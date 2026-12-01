@@ -189,6 +189,17 @@ size_t gangstar_texture_source_relieve(size_t bytes) {
     pthread_mutex_unlock(&source_lock);return freed;
 }
 #endif
+// A reduced (non-original) world texture already in the source cache: the
+// synchronous path then only copies it, so streaming would gain nothing.
+int gangstar_texture_lod_cached(uint32_t offset,uint32_t size) {
+#ifdef GANGSTAR_SMALL_LIGHTMAPS
+ RioSourceKey key={0,0,offset,size};
+ pthread_mutex_lock(&source_lock);int found=rio_source_find(&source_cache,key)!=NULL;pthread_mutex_unlock(&source_lock);
+ return found;
+#else
+ (void)offset;(void)size;return 0;
+#endif
+}
 int gangstar_texture_source_cached(uint32_t offset,uint32_t size) {
 #ifdef GANGSTAR_SMALL_LIGHTMAPS
  RioSourceKey key={0,1,offset,size};

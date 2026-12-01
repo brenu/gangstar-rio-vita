@@ -63,31 +63,38 @@ static void *worker(void *unused) {
         int slot;
         for (;;) {
             slot = -1;
-            // Bounded memory: never more than RIO_ATLAS_READY_MAX full buffers waiting.
             // Claimed jobs first (their texture is on screen), then oldest.
-            if (rio_atlas_ready_count(&table) < RIO_ATLAS_READY_MAX)
-                for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
-                    RioAtlasJob *j = &table.jobs[i];
-                    if (j->state != RIO_ATLAS_QUEUED) continue;
-                    if (slot < 0) { slot = (int)i; continue; }
-                    RioAtlasJob *best = &table.jobs[slot];
-                    if ((j->gl && !best->gl) || ((!j->gl == !best->gl) && j->born_us < best->born_us)) slot = (int)i;
-                }
-            if (slot >= 0) break;
+            for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
+                RioAtlasJob *j = &table.jobs[i];
+                if (j->state != RIO_ATLAS_QUEUED) continue;
+                if (slot < 0) { slot = (int)i; continue; }
+                RioAtlasJob *best = &table.jobs[slot];
+                if ((j->gl && !best->gl) || ((!j->gl == !best->gl) && j->born_us < best->born_us)) slot = (int)i;
+            }
+            // Bounded memory: loaded buffers waiting for a swap stay within RIO_ATLAS_READY_BYTES
+            // (one is always allowed, so an entry larger than the budget still streams).
+            if (slot >= 0) {
+                size_t waiting = rio_atlas_ready_bytes(&table);
+                if (!waiting || waiting + rio_atlas_job_bytes(&table.jobs[slot]) <= RIO_ATLAS_READY_BYTES) break;
+                slot = -1;
+            }
             pthread_cond_wait(&work, &lock);
         }
         RioAtlasJob *job = &table.jobs[slot];
         if (job->cancelled) { job->state = RIO_ATLAS_READY; pthread_mutex_unlock(&lock); continue; }
         job->state = RIO_ATLAS_READING;
-        int archive = job->archive; uint32_t offset = job->offset, size = job->size;
+        int archive = job->archive; uint32_t offset = job->offset;
+        uint32_t read_offset = job->read_offset, read_size = job->read_size;
         unsigned char header[128]; memcpy(header, job->header, sizeof(header));
         pthread_mutex_unlock(&lock);
 
+        // data = the target chain's header + its levels (the whole entry for full targets).
         uint64_t began = now_us();
-        unsigned char *data = malloc(size);
+        unsigned char *data = malloc(128 + (size_t)read_size);
         int fd = archive_fd(worker_fds, archive);
-        int ok = data && fd >= 0 && read_exact(fd, data, size, offset) && !memcmp(data, header, sizeof(header));
-        if (!ok) { free(data); data = NULL; }
+        int ok = data && fd >= 0 && read_exact(fd, data + 128, read_size, (uint64_t)offset + read_offset);
+        if (ok) memcpy(data, header, sizeof(header));
+        else { free(data); data = NULL; }
 
         pthread_mutex_lock(&lock);
         job->data = data;
@@ -106,9 +113,12 @@ static int ensure_worker(void) {
 }
 
 // Frame thread, from the OBB entry-open hook. Returns an owned placeholder DDS
-// (header + the entry's own small mips) or NULL for the normal path.
-void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, uint32_t *length) {
+// (header + the entry's own mips up to placeholder_edge) or NULL for the normal
+// path. target_edge 0 swaps in the full entry; otherwise its chain up to that edge.
+void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
+    unsigned placeholder_edge, uint32_t *length) {
     if (archive < 0 || archive > 1 || size < 128 || !length) return NULL;
+    if (target_edge && placeholder_edge >= target_edge) return NULL;
     uint64_t began = now_us();
     pthread_mutex_lock(&lock);
     int slot = rio_atlas_reserve(&table);
@@ -116,10 +126,13 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, ui
     table.jobs[slot].state = RIO_ATLAS_READING;   // held by this call while it reads
     pthread_mutex_unlock(&lock);
 
-    unsigned char header[128]; RioTextureLod plan; unsigned char *placeholder = NULL;
+    unsigned char header[128]; RioTextureLod plan, target; unsigned char *placeholder = NULL;
     int fd = archive_fd(frame_fds, archive);
     int ok = fd >= 0 && ensure_worker() && read_exact(fd, header, sizeof(header), offset) &&
-        rio_atlas_plan(header, size, &plan);
+        rio_lod_plan_edge(header, size, &plan, placeholder_edge);
+    // The swap target: the reduced chain when it differs from the entry, else the whole entry.
+    int full = !(ok && target_edge && rio_lod_plan_edge(header, size, &target, target_edge));
+    if (ok && full) { target.skip = 0; target.output_size = size; memcpy(target.header, header, 128); }
     if (ok) {
         placeholder = malloc(plan.output_size);
         ok = placeholder && read_exact(fd, placeholder + 128, plan.output_size - 128, (uint64_t)offset + 128 + plan.skip);
@@ -136,8 +149,9 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, ui
         free(placeholder); return NULL;
     }
     *job = (RioAtlasJob){.state = RIO_ATLAS_QUEUED, .archive = archive, .offset = offset, .size = size,
-        .born_us = now_us(), .signature_level_bytes = rio_atlas_level_bytes(width, height)};
-    memcpy(job->header, header, sizeof(header));
+        .born_us = now_us(), .signature_level_bytes = rio_atlas_level_bytes(width, height),
+        .read_offset = 128 + target.skip, .read_size = target.output_size - 128, .full = full};
+    memcpy(job->header, target.header, sizeof(job->header));
     memcpy(job->signature, placeholder + 128, RIO_ATLAS_SIGNATURE);
     {   // Whole-level hashes of the placeholder's level 0 and level 1.
         uint32_t first = rio_atlas_level_bytes(width, height);
@@ -177,7 +191,7 @@ static void swap(RioAtlasJob *job) {
     glBindTexture(GL_TEXTURE_2D, job->gl);
     uint32_t width = rio_lod_u32(job->header + 16), height = rio_lod_u32(job->header + 12);
     uint32_t levels = rio_lod_u32(job->header + 28);
-    const unsigned char *p = job->data + 128, *end = job->data + job->size;
+    const unsigned char *p = job->data + 128, *end = job->data + 128 + job->read_size;
     // Skip the top levels the engine itself skipped for this texture.
     for (unsigned skip = 0; skip < job->drop && levels > 1; ++skip, --levels) {
         p += rio_atlas_level_bytes(width, height);
@@ -201,22 +215,28 @@ static void swap(RioAtlasJob *job) { rio_atlas_test_swap(job); }
 static int gangstar_texture_hot_offer(int a, uint64_t o, uint32_t s, void *d) { (void)a; (void)o; (void)s; (void)d; return 0; }
 #endif
 
-// Frame thread, once per frame: at most one swap (one full-chain upload).
+// Frame thread, once per frame: up to RIO_ATLAS_SWAP_MAX swaps, stopping once
+// RIO_ATLAS_SWAP_BYTES were uploaded (always at least one ready swap).
 void gangstar_atlas_stream_frame(void) {
-    pthread_mutex_lock(&lock);
-    unsigned ready_before = rio_atlas_ready_count(&table);
-    int slot = rio_atlas_step(&table, now_us(), release);
-    if (rio_atlas_ready_count(&table) < ready_before) pthread_cond_signal(&work);   // room for another read
-    if (slot < 0) { pthread_mutex_unlock(&lock); return; }
-    RioAtlasJob job = table.jobs[slot];
-    table.jobs[slot] = (RioAtlasJob){0};   // taken: the worker never sees READY jobs
-    ++table.swapped;
-    pthread_cond_signal(&work);
-    pthread_mutex_unlock(&lock);
-    uint64_t began = now_us();
-    swap(&job);
-    swap_us += now_us() - began;
-    if (!gangstar_texture_hot_offer(job.archive, job.offset, job.size, job.data)) free(job.data);
+    size_t uploaded = 0;
+    for (unsigned n = 0; n < RIO_ATLAS_SWAP_MAX && uploaded < RIO_ATLAS_SWAP_BYTES; ++n) {
+        pthread_mutex_lock(&lock);
+        size_t waiting_before = rio_atlas_ready_bytes(&table);
+        int slot = rio_atlas_step(&table, now_us(), release);
+        if (rio_atlas_ready_bytes(&table) < waiting_before) pthread_cond_signal(&work);   // room for another read
+        if (slot < 0) { pthread_mutex_unlock(&lock); return; }
+        RioAtlasJob job = table.jobs[slot];
+        table.jobs[slot] = (RioAtlasJob){0};   // taken: the worker never sees READY jobs
+        ++table.swapped;
+        pthread_cond_signal(&work);
+        pthread_mutex_unlock(&lock);
+        uint64_t began = now_us();
+        swap(&job);
+        swap_us += now_us() - began;
+        uploaded += rio_atlas_job_bytes(&job);
+        // A full target is the entry's exact bytes: keep it for the next reopen.
+        if (!job.full || !gangstar_texture_hot_offer(job.archive, job.offset, job.size, job.data)) free(job.data);
+    }
 }
 
 #if defined(__vita__) && !defined(GANGSTAR_RELEASE_BUILD)

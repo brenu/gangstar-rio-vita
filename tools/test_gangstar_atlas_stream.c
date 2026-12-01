@@ -9,7 +9,8 @@
 #include <time.h>
 #include <unistd.h>
 
-void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, uint32_t *length);
+void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
+    unsigned placeholder_edge, uint32_t *length);
 void gangstar_atlas_stream_uploaded(unsigned level, unsigned format, uint32_t bytes, const void *data, unsigned bound);
 void gangstar_atlas_stream_deleted(int count, const unsigned *names);
 void gangstar_atlas_stream_frame(void);
@@ -23,10 +24,21 @@ ssize_t gangstar_archive_pread(int fd, void *b, size_t n, off_t o) { return prea
 static uint64_t clock_us = 1000;
 uint64_t rio_atlas_test_now(void) { return clock_us; }
 static unsigned swaps, swapped_gl, swapped_drop; static unsigned char *expected; static uint32_t expected_size;
+static uint32_t reduced_skip, reduced_bytes;   // set for the reduced (512 target) case
 void rio_atlas_test_swap(RioAtlasJob *job) {
     ++swaps; swapped_gl = job->gl; swapped_drop = job->drop;
-    assert(job->data && job->size == expected_size && !memcmp(job->data, expected, expected_size));
-    assert(rio_lod_u32(job->header + 16) == 2048 && rio_lod_u32(job->header + 28) == 12);
+    assert(job->data && job->size == expected_size);
+    if (job->full) {
+        assert(job->read_offset == 128 && job->read_size == expected_size - 128);
+        assert(!memcmp(job->data, expected, expected_size));
+        assert(rio_lod_u32(job->header + 16) == 2048 && rio_lod_u32(job->header + 28) == 12);
+    } else {
+        // Only the entry's own 512 chain, behind a header describing it.
+        assert(job->read_offset == 128 + reduced_skip && job->read_size == reduced_bytes);
+        assert(!memcmp(job->data + 128, expected + 128 + reduced_skip, reduced_bytes));
+        assert(rio_lod_u32(job->data + 16) == 512 && rio_lod_u32(job->data + 12) == 512 && rio_lod_u32(job->data + 28) == 10);
+        assert(!memcmp(job->data, job->header, 128));
+    }
 }
 
 static uint32_t chain_bytes(uint32_t edge, unsigned levels) {
@@ -73,7 +85,7 @@ int main(void) {
     assert(rio_lod_u32(plan.header + 16) == 256 && rio_lod_u32(plan.header + 12) == 256 && rio_lod_u32(plan.header + 28) == 9);
 
     // Open: placeholder bytes come from the tail of the entry.
-    uint32_t length = 0; unsigned char *placeholder = gangstar_atlas_stream_open(0, 0, size, &length);
+    uint32_t length = 0; unsigned char *placeholder = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length);
     assert(placeholder && length == plan.output_size);
     assert(!memcmp(placeholder, plan.header, 128) && !memcmp(placeholder + 128, entry + 128 + plan.skip, tail));
 
@@ -96,7 +108,7 @@ int main(void) {
     assert(swapped_drop == 0);
 
     // The engine skips the top mip (characters): its first upload is our level 1.
-    placeholder = gangstar_atlas_stream_open(0, 0, size, &length); assert(placeholder);
+    placeholder = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length); assert(placeholder);
     uint32_t level1 = rio_atlas_level_bytes(128, 128);
     unsigned char *tampered = malloc(level0); memcpy(tampered, placeholder + 128, level0); tampered[level0 - 1] ^= 1;
     gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, level0, tampered, 55);   // same prefix, other bytes: no match
@@ -108,30 +120,65 @@ int main(void) {
     assert(swaps == 2 && swapped_gl == 55 && swapped_drop == 1);
     free(placeholder);
 
+    // Reduced world texture: 128 placeholder, 512 chain swapped in (not the full entry).
+    {
+        RioTextureLod p128, t512;
+        assert(rio_lod_plan_edge(entry, size, &p128, 128) && rio_lod_plan_edge(entry, size, &t512, 512));
+        reduced_skip = t512.skip; reduced_bytes = t512.output_size - 128;
+        placeholder = gangstar_atlas_stream_open(0, 0, size, 512, 128, &length);
+        assert(placeholder && length == p128.output_size && rio_lod_u32(placeholder + 16) == 128);
+        assert(!memcmp(placeholder + 128, entry + 128 + p128.skip, p128.output_size - 128));
+        uint32_t l128 = rio_atlas_level_bytes(128, 128);
+        unsigned before = swaps;
+        gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, l128, placeholder + 128, 61);
+        settle_worker(1); gangstar_atlas_stream_frame();
+        assert(swaps == before + 1 && swapped_gl == 61 && swapped_drop == 0);
+        free(placeholder);
+        // A placeholder edge not below the target is refused.
+        assert(!gangstar_atlas_stream_open(0, 0, size, 512, 512, &length));
+    }
+
+    // Several small ready swaps go in one frame (up to RIO_ATLAS_SWAP_MAX).
+    {
+        RioTextureLod t512; assert(rio_lod_plan_edge(entry, size, &t512, 512));
+        reduced_skip = t512.skip; reduced_bytes = t512.output_size - 128;
+        unsigned char *ph[RIO_ATLAS_SWAP_MAX + 1];
+        uint32_t l128 = rio_atlas_level_bytes(128, 128);
+        for (unsigned i = 0; i <= RIO_ATLAS_SWAP_MAX; ++i) {
+            ph[i] = gangstar_atlas_stream_open(0, 0, size, 512, 128, &length); assert(ph[i]);
+            gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, l128, ph[i] + 128, 200 + i);
+        }
+        settle_worker(RIO_ATLAS_SWAP_MAX + 1);
+        unsigned before = swaps; gangstar_atlas_stream_frame();
+        assert(swaps == before + RIO_ATLAS_SWAP_MAX);              // capped per frame
+        gangstar_atlas_stream_frame(); assert(swaps == before + RIO_ATLAS_SWAP_MAX + 1);
+        for (unsigned i = 0; i <= RIO_ATLAS_SWAP_MAX; ++i) free(ph[i]);
+    }
+
     // Deleted before the swap: never swapped, slot reclaimed.
-    placeholder = gangstar_atlas_stream_open(0, size, size, &length); assert(placeholder);
+    placeholder = gangstar_atlas_stream_open(0, size, size, 0, 256, &length); assert(placeholder);
     gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, level0, placeholder + 128, 77);
     unsigned names[2] = {5, 77}; gangstar_atlas_stream_deleted(2, names);
     settle_worker(1); gangstar_atlas_stream_frame();
-    assert(swaps == 2 && gangstar_atlas_stream_stats().cancelled == 1);
+    assert(swaps == 3 + RIO_ATLAS_SWAP_MAX + 1 && gangstar_atlas_stream_stats().cancelled == 1);
     free(placeholder);
 
     // Not uploaded in time: parked without data; a late upload still swaps.
-    placeholder = gangstar_atlas_stream_open(0, 0, size, &length); assert(placeholder);
+    placeholder = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length); assert(placeholder);
     settle_worker(1);
     clock_us += RIO_ATLAS_UNCLAIMED_US + 1; gangstar_atlas_stream_frame();
     RioAtlasTable t = gangstar_atlas_stream_stats();
-    assert(swaps == 2 && t.parked == 1);
+    assert(swaps == 3 + RIO_ATLAS_SWAP_MAX + 1 && t.parked == 1);
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) if (t.jobs[i].state == RIO_ATLAS_PARKED) assert(!t.jobs[i].data);
     clock_us += 30000000;   // 30 s later the engine uploads it
     gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, level0, placeholder + 128, 99);
     t = gangstar_atlas_stream_stats(); assert(t.late_claims == 1);
     settle_worker(1); gangstar_atlas_stream_frame();
-    assert(swaps == 3 && swapped_gl == 99);
+    assert(swaps == 4 + RIO_ATLAS_SWAP_MAX + 1 && swapped_gl == 99);
     free(placeholder);
 
     // Parked too long: retired, never swapped.
-    placeholder = gangstar_atlas_stream_open(0, 0, size, &length); assert(placeholder);
+    placeholder = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length); assert(placeholder);
     settle_worker(1);
     clock_us += RIO_ATLAS_UNCLAIMED_US + 1; gangstar_atlas_stream_frame();
     clock_us += RIO_ATLAS_PARK_US + 1; gangstar_atlas_stream_frame();
@@ -141,19 +188,20 @@ int main(void) {
     assert(gangstar_atlas_stream_stats().unmatched >= 1);
     free(placeholder);
 
-    // Memory bound: with every slot queued, at most RIO_ATLAS_READY_MAX buffers are ever loaded.
+    // Memory bound: with every slot queued, loaded buffers stay within RIO_ATLAS_READY_BYTES.
+    const unsigned fit = RIO_ATLAS_READY_BYTES / size ? RIO_ATLAS_READY_BYTES / size : 1;
     unsigned char *open_now[RIO_ATLAS_SLOTS];
-    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) { open_now[i] = gangstar_atlas_stream_open(0, 0, size, &length); assert(open_now[i]); }
-    assert(!gangstar_atlas_stream_open(0, 0, size, &length) && gangstar_atlas_stream_stats().busy == 1);
-    settle_worker(RIO_ATLAS_READY_MAX);
+    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) { open_now[i] = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length); assert(open_now[i]); }
+    assert(!gangstar_atlas_stream_open(0, 0, size, 0, 256, &length) && gangstar_atlas_stream_stats().busy == 1);
+    settle_worker(fit);
     { struct timespec pause = {0, 20000000}; nanosleep(&pause, NULL); }
     t = gangstar_atlas_stream_stats();
     unsigned loaded = 0;
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) loaded += t.jobs[i].data != NULL;
-    assert(loaded == RIO_ATLAS_READY_MAX);
+    assert(loaded == fit);
     // Parking frees buffers and lets the worker go on; parked slots are reused by new opens.
     clock_us += RIO_ATLAS_UNCLAIMED_US + 1; gangstar_atlas_stream_frame();
-    unsigned char *reused = gangstar_atlas_stream_open(0, 0, size, &length); assert(reused);
+    unsigned char *reused = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length); assert(reused);
     free(reused);
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) free(open_now[i]);
 
@@ -170,10 +218,10 @@ int main(void) {
     unsigned free_slots = 0; t = gangstar_atlas_stream_stats();
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) free_slots += t.jobs[i].state == RIO_ATLAS_FREE;
     assert(free_slots > 0);
-    assert(!gangstar_atlas_stream_open(0, 0, size, &length));
+    assert(!gangstar_atlas_stream_open(0, 0, size, 0, 256, &length));
     t = gangstar_atlas_stream_stats();
-    assert(t.ineligible == ineligible_before + 1 && swaps == 3);
+    assert(t.ineligible == ineligible_before + 1 && swaps == 4 + RIO_ATLAS_SWAP_MAX + 1);
 
     unlink(path); free(entry); free(second);
-    puts("Atlas streaming: tail placeholder plan, whole-level hash claim, worker read and one swap, engine-skipped top mip swaps without it, delete cancels, parked late claim swaps, park expiry, 3-buffer memory bound, full-table and invalid-layout fallback passed");
+    puts("Atlas streaming: tail placeholder plan, whole-level hash claim, worker read and one swap, engine-skipped top mip swaps without it, reduced 512 target from a 128 placeholder, delete cancels, parked late claim swaps, park expiry, byte-bounded waiting buffers, several small swaps per frame, full-table and invalid-layout fallback passed");
 }

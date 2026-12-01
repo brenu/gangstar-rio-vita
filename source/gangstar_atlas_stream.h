@@ -10,6 +10,12 @@
  * worker reads the full entry; the frame thread then re-uploads the full chain
  * into the same GL texture. Final pixels are the original data.
  *
+ * The same path serves the reduced world textures (GANGSTAR_WORLD_TEXTURE_LOD):
+ * their target is the entry's own 512x512-and-smaller chain, the texture the
+ * port serves today, and the placeholder is its 128x128 tail. On hardware
+ * ~260 first-time loads of these, read synchronously, were the largest single
+ * cost of the frame drops on a favela-Copacabana drive (30 Nov 2026).
+ *
  * The GL texture is identified by content: the first upload of a placeholder's
  * level 0 carries our bytes (a hash of the whole level), and the texture bound
  * at that moment is the one. Some textures have the engine skip their top mip
@@ -23,8 +29,10 @@
 #include <stdint.h>
 
 #define RIO_ATLAS_EDGE 256u
-#define RIO_ATLAS_SLOTS 32u
-#define RIO_ATLAS_READY_MAX 3u          // full-size buffers waiting for a swap
+#define RIO_ATLAS_SLOTS 128u            // jobs are small; district bursts open dozens at once
+#define RIO_ATLAS_READY_BYTES (6u * 1024u * 1024u)   // loaded buffers waiting for a swap
+#define RIO_ATLAS_SWAP_MAX 4u           // swaps per frame ...
+#define RIO_ATLAS_SWAP_BYTES (1024u * 1024u)         // ... until this much was uploaded (at least one)
 #define RIO_ATLAS_SIGNATURE 32u
 #define RIO_ATLAS_FORMAT 0x8d64u        // GL_ETC1_RGB8_OES
 #define RIO_ATLAS_UNCLAIMED_US 4000000u // unclaimed: drop the full data, keep the record
@@ -39,7 +47,9 @@ typedef struct {
     uint32_t offset, size;
     unsigned gl;                        // 0 until the placeholder's upload is seen
     uint64_t born_us, claimed_us;
-    unsigned char header[128];          // original header: the full chain to upload
+    unsigned char header[128];          // header of the chain to upload (the full entry, or its reduced target)
+    uint32_t read_offset, read_size;    // that chain's bytes within the entry (after the 128-byte header)
+    int full;                           // the target is the whole entry (then it may go to the hot cache)
     unsigned char signature[RIO_ATLAS_SIGNATURE];
     uint32_t signature_level_bytes;     // placeholder level-0 size
     uint64_t hash[2];                   // whole placeholder level 0 and level 1
@@ -75,6 +85,13 @@ static inline int rio_atlas_reserve(RioAtlasTable *t) {
     }
     if (oldest >= 0) { t->jobs[oldest] = (RioAtlasJob){0}; ++t->expired; }
     return oldest;
+}
+static inline uint32_t rio_atlas_job_bytes(const RioAtlasJob *j) { return 128u + j->read_size; }
+static inline size_t rio_atlas_ready_bytes(const RioAtlasTable *t) {
+    size_t n = 0;
+    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i)
+        if (t->jobs[i].state == RIO_ATLAS_READY && t->jobs[i].data) n += rio_atlas_job_bytes(&t->jobs[i]);
+    return n;
 }
 static inline unsigned rio_atlas_ready_count(const RioAtlasTable *t) {
     unsigned n = 0;

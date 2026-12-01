@@ -29,7 +29,10 @@
 void *gangstar_texture_hot_get(int archive, uint64_t offset, uint32_t size);
 #ifdef GANGSTAR_ATLAS_STREAMING
 void *gangstar_texture_hot_peek(int archive, uint64_t offset, uint32_t size);
-void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, uint32_t *length);
+void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
+    unsigned placeholder_edge, uint32_t *length);
+int gangstar_texture_lod_cached(uint32_t offset, uint32_t size);
+#define RIO_ATLAS_EDGE_FULL 256u   // large atlases: 256x256 placeholder, full chain swapped in
 // Large ETC chains the engine creates synchronously; lightmaps stream natively.
 // Car and character textures are excluded: they reload often and sit close to
 // the camera, and the engine skips their top mip (a brief blur would show).
@@ -571,6 +574,21 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                         !strcmp(base, "patch.12136.com.gameloft.android.ANMP.GloftG4HM.obb") ? 1 : -1;
                     if (archive >= 0) {
 #ifdef GANGSTAR_SMALL_LIGHTMAPS
+#ifdef GANGSTAR_ATLAS_STREAMING
+                        // Reduced world textures: a 128x128 placeholder now, their 512 chain from
+                        // the streaming worker (a cached reduction still takes the path below).
+                        if (main && make_memory_file && archive == 0 && rio_lod_replace_source(name) &&
+                            !rio_lod_car_name(name) && !gangstar_texture_lod_cached(entry->offset, entry->size)) {
+                            uint32_t placeholder_length = 0;
+                            void *placeholder = gangstar_atlas_stream_open(archive, entry->offset, entry->size,
+                                GANGSTAR_TEXTURE_LOD_EDGE, 128, &placeholder_length);
+                            if (placeholder) {
+                                uintptr_t result = make_memory_file(a, placeholder, placeholder_length, name, 1);
+                                if (*(uintptr_t *)a) return result;
+                                free(placeholder);
+                            }
+                        }
+#endif
                         if (make_memory_file && archive == 0 && rio_lod_cache_source(name)) {
                             uint32_t length = 0;
                             const void *small = rio_lod_original_source(name) ?
@@ -611,7 +629,8 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #ifdef GANGSTAR_ATLAS_STREAMING
                             uint32_t placeholder_length = 0;
                             void *placeholder = streamed ?
-                                gangstar_atlas_stream_open(archive, entry->offset, entry->size, &placeholder_length) : NULL;
+                                gangstar_atlas_stream_open(archive, entry->offset, entry->size, 0, RIO_ATLAS_EDGE_FULL,
+                                    &placeholder_length) : NULL;
                             if (placeholder) {
 #ifndef GANGSTAR_RELEASE_BUILD
                                 { void gangstar_atlas_stream_trace_open(const char *, const unsigned char *, uint32_t);
