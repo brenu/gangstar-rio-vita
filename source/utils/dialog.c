@@ -152,6 +152,9 @@ void save_protection_error(const char *reason) {
     gangstar_log_finish();
     gl_init();
     if(init_msg_dialog(message)>=0) {
+#ifdef GANGSTAR_GL_QUEUE
+        { void gangstar_glq_drain(void); gangstar_glq_drain(); }
+#endif
         while(!get_msg_dialog_result()) {
             glClearColor(0.0f,0.0f,0.0f,1.0f);
             glClear(GL_COLOR_BUFFER_BIT);

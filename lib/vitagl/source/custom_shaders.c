@@ -36,6 +36,30 @@
 #include "utils/xxhash_utils.h"
 #ifdef HAVE_SHADER_CACHE
 char vgl_shader_cache_path[256];
+#include "utils/ram_shader_cache.h"
+vgl_ram_shader_cache vgl_ram_shaders;   // port: RAM copy of cache files (see header)
+// Cache-file bytes for `hash`: RAM first, then the file (kept in RAM for next
+// time). Sets *owned when the caller must vgl_free the buffer. NULL: no cache.
+static void *load_shader_cache(uint64_t hash, const char *fname, size_t *sz, int *owned) {
+	const void *ram = vgl_ram_shader_find(&vgl_ram_shaders, hash, sz);
+	if (ram) { *owned = 0; return (void *)ram; }
+	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
+	if (f < 0) return NULL;
+	*sz = sceIoLseek(f, 0, SCE_SEEK_END);
+	sceIoLseek(f, 0, SCE_SEEK_SET);
+	void *buf = vglMalloc(*sz);
+	sceIoRead(f, buf, *sz);
+	sceIoClose(f);
+	vgl_ram_shader_store(&vgl_ram_shaders, hash, buf, *sz);
+	*owned = 1;
+	return buf;
+}
+// Port diagnostics: counters since the previous call (entries/bytes are totals).
+void vglRamShaderStats(unsigned *hits, unsigned *misses, unsigned *entries, unsigned *bytes) {
+	*hits = vgl_ram_shaders.hits; *misses = vgl_ram_shaders.misses;
+	*entries = vgl_ram_shaders.count; *bytes = (unsigned)vgl_ram_shaders.bytes;
+	vgl_ram_shaders.hits = vgl_ram_shaders.misses = 0;
+}
 #endif
 #ifdef HAVE_TEX_CACHE
 char vgl_file_cache_path[256];
@@ -470,6 +494,33 @@ static GLboolean rio_needs_vertex_snapshot(program *p,void **ptrs,uintptr_t rang
  }
  return GL_FALSE;
 }
+#ifdef RIO_SNAPSHOT_DIAG
+/* Repeated copies of one source span in a frame. "Unchanged" means no native
+ * temporary allocation happened in between: an upper bound on safe reuse. */
+extern unsigned gangstar_vertex_scratch_generation(void) __attribute__((weak));
+static struct {uintptr_t begin,end;unsigned generation;} rio_dup[64];
+static unsigned rio_dup_used,rio_dup_frame;
+static uint64_t rio_dup_same_bytes,rio_dup_unchanged_bytes,rio_dup_spans;
+static void rio_snapshot_note(uintptr_t begin,uintptr_t end) {
+ if(rio_dup_frame!=vgl_framecount){rio_dup_frame=vgl_framecount;rio_dup_used=0;}
+ unsigned generation=gangstar_vertex_scratch_generation?gangstar_vertex_scratch_generation():0;
+ ++rio_dup_spans;
+ for(unsigned i=0;i<rio_dup_used;++i)if(rio_dup[i].begin==begin && rio_dup[i].end==end) {
+  rio_dup_same_bytes+=end-begin;
+  if(rio_dup[i].generation==generation)rio_dup_unchanged_bytes+=end-begin;
+  rio_dup[i].generation=generation;return;
+ }
+ if(rio_dup_used<64)rio_dup[rio_dup_used++]=(typeof(rio_dup[0])){begin,end,generation};
+}
+void vglGetSnapshotDupStats(uint64_t *spans,uint64_t *same,uint64_t *unchanged) {
+ THREAD_SAFE()
+ *spans=rio_dup_spans;*same=rio_dup_same_bytes;*unchanged=rio_dup_unchanged_bytes;
+ rio_dup_spans=rio_dup_same_bytes=rio_dup_unchanged_bytes=0;
+}
+#define RIO_SNAPSHOT_NOTE(begin,end) rio_snapshot_note(begin,end)
+#else
+#define RIO_SNAPSHOT_NOTE(begin,end) ((void)0)
+#endif
 /* Preserve streams from the native thread-local temporary heap. Their
  * storage is released/reused between meshes before GXM consumes the draw.
  * Stable streams remain direct. Unavailable heap metadata copies everything. */
@@ -517,6 +568,7 @@ static GLboolean rio_snapshot_streams_impl(program *p,SceGxmVertexAttribute *att
    return GL_FALSE;
   }
   snapshot+=prefix;
+  RIO_SNAPSHOT_NOTE(spans[j].begin,spans[j].end);
   vgl_fast_memcpy(snapshot,(const void *)spans[j].begin,bytes);rio_snapshot_bytes+=bytes;
   for(unsigned i=0;i<p->attr_num;++i)if(spans[j].attributes&(1u<<i)) {
    uintptr_t source=(uintptr_t)ptrs[i]+(size_t)first*streams[i].stride;
@@ -800,7 +852,13 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
 		SceShaccCgCompileOutput *cout = (SceShaccCgCompileOutput *)shark_get_internal_compile_output();
 		SceShaccCgParameter param = sceShaccCgGetFirstParameter(cout);
 		while (param) {
-			if (sceShaccCgGetParameterClass(param) == SCE_SHACCCG_PARAMETERCLASS_MATRIX) {
+			SceShaccCgParameterClass param_class = sceShaccCgGetParameterClass(param);
+			// Arrays of matrices (e.g. "uniform mat4 BoneMatrices[48]") are matrices too: report
+			// them as GL_FLOAT_MAT4 x 48 like GLES drivers do, not as GL_FLOAT_VEC4 x 192.
+			if (param_class == SCE_SHACCCG_PARAMETERCLASS_ARRAY && sceShaccCgGetArraySize(param) &&
+				sceShaccCgGetParameterClass(sceShaccCgGetArrayParameter(param, 0)) == SCE_SHACCCG_PARAMETERCLASS_MATRIX)
+				param_class = SCE_SHACCCG_PARAMETERCLASS_MATRIX;
+			if (param_class == SCE_SHACCCG_PARAMETERCLASS_MATRIX) {
 				matrix_uniform *m = (matrix_uniform *)vglMalloc(sizeof(matrix_uniform));
 				m->ptr = sceGxmProgramFindParameterByName(s->prog, sceShaccCgGetParameterName(param));
 				m->chain = s->mat;
@@ -828,6 +886,12 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
 	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
 	sceIoWrite(f, buf, sz);
 	sceIoClose(f);
+	{   // The file name is "<path>/<hash>.gxp": keep the same bytes in RAM under that hash.
+		const char *slash = strrchr(cache_fname, '/');
+		char *end = NULL;
+		unsigned long long hash = strtoull(slash ? slash + 1 : cache_fname, &end, 16);
+		if (end && !strcmp(end, ".gxp")) vgl_ram_shader_store(&vgl_ram_shaders, hash, buf, sz);
+	}
 	vgl_free(buf);
 #endif
 }
@@ -2032,18 +2096,15 @@ void glCompileShader(GLuint handle) {
 	
 #ifdef HAVE_SHADER_CACHE
 	char fname[256];
-	sprintf(fname, "%s/%llX.gxp", vgl_shader_cache_path, XXH3_64bits(s->source, s->size));
-	SceUID f = sceIoOpen(fname, SCE_O_RDONLY, 0777);
-	if (f >= 0) {
+	uint64_t source_hash = XXH3_64bits(s->source, s->size);
+	sprintf(fname, "%s/%llX.gxp", vgl_shader_cache_path, (unsigned long long)source_hash);
+	size_t cached_size = 0; int cached_owned = 0;
+	void *cached = load_shader_cache(source_hash, fname, &cached_size, &cached_owned);
+	if (cached) {
 		vgl_free(s->source);
 		s->source = NULL;
-		size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
-		sceIoLseek(f, 0, SCE_SEEK_SET);
-		void *buf = vglMalloc(sz);
-		sceIoRead(f, buf, sz);
-		sceIoClose(f);
-		unserialize_shader(buf, sz, s, GL_FALSE);
-		vgl_free(buf);
+		unserialize_shader(cached, cached_size, s, GL_FALSE);
+		if (cached_owned) vgl_free(cached);
 		return;
 	}
 #endif
@@ -2412,29 +2473,23 @@ void glLinkProgram(GLuint progr) {
 		char frag_fname[256], vert_fname[256];
 		char *fname;
 		if (!p->vshader->prog) {
-			sprintf(vert_fname, "%s/%llX.gxp", vgl_shader_cache_path, XXH3_64bits(p->vshader->source, p->vshader->size));
-			SceUID f = sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
-			if (f >= 0) {
-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
-				sceIoLseek(f, 0, SCE_SEEK_SET);
-				void *buf = vglMalloc(sz);
-				sceIoRead(f, buf, sz);
-				sceIoClose(f);
+			uint64_t hash = XXH3_64bits(p->vshader->source, p->vshader->size);
+			sprintf(vert_fname, "%s/%llX.gxp", vgl_shader_cache_path, (unsigned long long)hash);
+			size_t sz = 0; int owned = 0;
+			void *buf = load_shader_cache(hash, vert_fname, &sz, &owned);
+			if (buf) {
 				unserialize_shader(buf, sz, p->vshader, GL_TRUE);
-				vgl_free(buf);
+				if (owned) vgl_free(buf);
 			}
 		}
 		if (!p->fshader->prog) {
-			sprintf(frag_fname, "%s/%llX.gxp", vgl_shader_cache_path, XXH3_64bits(p->fshader->source, p->fshader->size));
-			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
-			if (f >= 0) {
-				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
-				sceIoLseek(f, 0, SCE_SEEK_SET);
-				void *buf = vglMalloc(sz);
-				sceIoRead(f, buf, sz);
-				sceIoClose(f);
+			uint64_t hash = XXH3_64bits(p->fshader->source, p->fshader->size);
+			sprintf(frag_fname, "%s/%llX.gxp", vgl_shader_cache_path, (unsigned long long)hash);
+			size_t sz = 0; int owned = 0;
+			void *buf = load_shader_cache(hash, frag_fname, &sz, &owned);
+			if (buf) {
 				unserialize_shader(buf, sz, p->fshader, GL_TRUE);
-				vgl_free(buf);
+				if (owned) vgl_free(buf);
 			}
 		}
 #endif

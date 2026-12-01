@@ -85,6 +85,12 @@ void soloader_init_all() {
 
     resolve_imports(&so_mod);
     l_success("SO imports resolved.");
+#ifdef GANGSTAR_GL_CENSUS
+    { void gangstar_gl_census_install(so_module *); gangstar_gl_census_install(&so_mod); }
+#endif
+#ifdef GANGSTAR_GL_QUEUE
+    { void gangstar_glq_install(struct so_module *); gangstar_glq_install((struct so_module *)&so_mod); }
+#endif
 
     so_patch();
     l_success("SO patched.");

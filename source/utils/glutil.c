@@ -51,8 +51,13 @@ extern so_module so_mod;
 unsigned gangstar_vertex_scratch_ranges(uintptr_t *ranges,unsigned capacity) {
  static uintptr_t (*get_heap)(void);
  static int resolved,reported_fallback;
- static uintptr_t reported[4],stack_lo,stack_hi;
- static SceUID stack_tid=-1;
+ static uintptr_t reported[4];
+ // The frame thread and the GL worker both classify vertex pointers; each
+ // thread owns one stack cache, so neither evicts nor tears the other's.
+ static struct {SceUID tid;uintptr_t lo,hi;} stacks[2]={{-1,0,0},{-1,0,0}};
+ SceUID self=sceKernelGetThreadId();
+ unsigned which=stacks[0].tid==self?0:stacks[1].tid==self?1:stacks[0].tid==-1?0:1;
+ SceUID stack_tid=stacks[which].tid;uintptr_t stack_lo=stacks[which].lo,stack_hi=stacks[which].hi;
  if(capacity<2)return 0;
  if(!resolved) {
   resolved=1;
@@ -67,13 +72,14 @@ unsigned gangstar_vertex_scratch_ranges(uintptr_t *ranges,unsigned capacity) {
  if(heap && !(heap&3)) {
   const uintptr_t *bounds=(const uintptr_t *)heap;
   uintptr_t begin=bounds[0],end=bounds[1];
-  SceUID tid=sceKernelGetThreadId();
+  SceUID tid=self;
   if(stack_tid!=tid) {
    SceKernelThreadInfo info={.size=sizeof(info)};
    if(sceKernelGetThreadInfo(tid,&info)>=0 && info.stack && info.stackSize>0 &&
       (uintptr_t)info.stack<=UINTPTR_MAX-(uintptr_t)info.stackSize) {
     stack_tid=tid;stack_lo=(uintptr_t)info.stack;stack_hi=stack_lo+(uintptr_t)info.stackSize;
    } else {stack_tid=-1;stack_lo=stack_hi=0;}
+   stacks[which].lo=stack_lo;stacks[which].hi=stack_hi;stacks[which].tid=stack_tid;
   }
   if(begin && end>begin && end-begin<=64u*1024*1024 && !(begin&3) && !(end&3) && stack_hi>stack_lo) {
    ranges[0]=begin;ranges[1]=end;ranges[2]=stack_lo;ranges[3]=stack_hi;
@@ -90,6 +96,9 @@ unsigned gangstar_vertex_scratch_ranges(uintptr_t *ranges,unsigned capacity) {
 
 #endif
 
+#ifdef GANGSTAR_GL_QUEUE
+#include "gangstar_glq.h"
+#endif
 static int graphics_ready;
 
 /* Called only at initialization; preserve exact placement evidence in quiet builds. */
@@ -118,6 +127,9 @@ void gl_init() {
     GLboolean fallback = vglInitWithCustomSizes(0, 960, 544,
         ram_mib * 1024 * 1024, 96 * 1024 * 1024, physical_mib * 1024 * 1024, 0, SCE_GXM_MULTISAMPLE_NONE);
     graphics_ready = 1;
+#ifdef GANGSTAR_GL_QUEUE
+    gangstar_glq_start();
+#endif
 #ifdef GANGSTAR_FRAME_CAP_30
     // Frame work is 25-40 ms in the city, so presenting on every vblank gives
     // an uneven mix of 16/33/50 ms frames that reads as stutter. Present every
@@ -134,8 +146,15 @@ void gl_init() {
             after.size_user, after.size_cdram, after.size_phycont);
 }
 
+#ifdef GANGSTAR_GL_QUEUE
+static void gl_swap_buffers(void) { vglSwapBuffers(GL_FALSE); }
+#endif
 void gl_swap() {
+#ifdef GANGSTAR_GL_QUEUE
+    gangstar_glq_swap(gl_swap_buffers);
+#else
     vglSwapBuffers(GL_FALSE);
+#endif
 #ifdef GANGSTAR_SELECTIVE_VERTEX_COPY
     gangstar_vertex_scratch_frame_end();
 #endif
@@ -144,6 +163,9 @@ void gl_swap() {
 void gl_shutdown(void) {
     if (!graphics_ready) return;
     l_info("Graphics shutdown: waiting for GPU/display submissions");
+#ifdef GANGSTAR_GL_QUEUE
+    gangstar_glq_drain();
+#endif
     glFinish();
     int result = sceGxmDisplayQueueFinish();
     l_info("Graphics shutdown: display queue drained result=0x%x", result);
@@ -200,6 +222,23 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
         glGetShaderiv(shader, GL_SHADER_TYPE, &kind);
         l_info("Gangstar shader source: id=%u type=0x%x bytes=%u hash=%s", shader, kind, (unsigned)total_length, digest);
         free(digest);
+    }
+#endif
+#ifdef GANGSTAR_REPEAT_CENSUS
+    { void gangstar_skin_census_source(uint32_t, const char *, size_t); gangstar_skin_census_source(shader, str, total_length); }
+#endif
+#ifdef GANGSTAR_GPU_SKINNING
+    {
+        // Character shaders get Gameloft's GPU-skinning inputs so the engine skins on the GPU.
+        char *gangstar_gpu_skin_patch(const char *, size_t, size_t *);
+        size_t patched_length = 0;
+        char *patched = gangstar_gpu_skin_patch(str, total_length, &patched_length);
+        if (patched) {
+            l_info("Gangstar GPU skinning: shader %u patched (%u -> %u bytes)", shader, (unsigned)total_length, (unsigned)patched_length);
+            load_shader(shader, patched, patched_length);
+            free(patched); free(str);
+            return;
+        }
     }
 #endif
     load_shader(shader, str, total_length);
@@ -391,6 +430,9 @@ void glLinkProgram_soloader(GLuint program) {
         l_error("Gangstar program %u link failed: %s", program, diagnostic);
         return;
     }
+#ifdef GANGSTAR_REPEAT_CENSUS
+    { void gangstar_skin_census_link(uint32_t); gangstar_skin_census_link(program); }
+#endif
 #ifdef GANGSTAR_GRAPHICS_DIAGNOSTICS
     GLint attributes = 0;
     glGetProgramiv(program, GL_ACTIVE_ATTRIBUTES, &attributes);
@@ -427,6 +469,19 @@ void glVertexAttribPointer_soloader(GLuint index, GLint size, GLenum type, GLboo
 
 // On-demand, one-frame evidence. Retain only observed API inputs, never change
 // native uniforms or vertex data to manufacture an apparently correct HUD.
+#if defined(GANGSTAR_REPEAT_CENSUS) && defined(GANGSTAR_GPU_SKINNING)
+void gangstar_skin_uniform_location(GLuint, const char *, GLint);
+void gangstar_skin_uniform_value(const char *, GLint, GLsizei, const GLfloat *, unsigned);
+#define RIO_SKIN_LOCATION(p, n, l) gangstar_skin_uniform_location(p, n, l)
+#define RIO_SKIN_VALUE(k, l, c, v, f) gangstar_skin_uniform_value(k, l, c, v, f)
+#else
+#define RIO_SKIN_LOCATION(p, n, l) ((void)0)
+#define RIO_SKIN_VALUE(k, l, c, v, f) ((void)0)
+#endif
+void glUniform4f_soloader(GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    const GLfloat value[4] = {x, y, z, w}; RIO_SKIN_VALUE("4f", location, 1, value, 4); (void)value;
+    glUniform4f(location, x, y, z, w);
+}
 #if defined(GANGSTAR_GRAPHICS_DIAGNOSTICS) || defined(GANGSTAR_VERTEX_TRACE)
 #include <so_util/so_util.h>
 extern so_module so_mod;
@@ -450,6 +505,7 @@ static struct HudUniform *hud_uniform(GLint location, int create) {
 }
 GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name) {
     GLint location = glGetUniformLocation(program, name);
+    RIO_SKIN_LOCATION(program, name, location);
     if (name && (strstr(name, "Matrix") || strstr(name, "matrix") || strstr(name, "scaleoffset") || strstr(name, "Sampler") || strstr(name, "texture") || strstr(name, "Color"))) {
         struct HudUniform *entry = hud_uniform(location, 1);
         if (entry) {
@@ -472,12 +528,14 @@ static void hud_values(GLint location, int count, int transpose, const GLfloat *
     }
 }
 void glUniformMatrix4fv_soloader(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
+    RIO_SKIN_VALUE(transpose ? "matrix4fv-transposed" : "matrix4fv", location, count, value, 16);
     hud_values(location, count, transpose, value, 16);
     uint64_t began=gangstar_render_begin(RIO_RENDER_MATRIX,count>0?(unsigned)count:0);
     glUniformMatrix4fv(location, count, transpose, value);
     gangstar_render_end(RIO_RENDER_MATRIX,began);
 }
 void glUniform4fv_soloader(GLint location, GLsizei count, const GLfloat *value) {
+    RIO_SKIN_VALUE("4fv", location, count, value, 4);
     hud_values(location, count, 0, value, 4);
     uint64_t began=gangstar_render_begin(RIO_RENDER_UNIFORM4,count>0?(unsigned)count:0);
     glUniform4fv(location, count, value);
@@ -648,14 +706,18 @@ void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const void
 #else
 GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name) {
     uint64_t began=gangstar_render_begin(RIO_RENDER_LOCATION,1);
-    GLint result=glGetUniformLocation(program,name);gangstar_render_end(RIO_RENDER_LOCATION,began);return result;
+    GLint result=glGetUniformLocation(program,name);gangstar_render_end(RIO_RENDER_LOCATION,began);
+    RIO_SKIN_LOCATION(program, name, result);
+    return result;
 }
 void glUniformMatrix4fv_soloader(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
+    RIO_SKIN_VALUE(transpose ? "matrix4fv-transposed" : "matrix4fv", location, count, value, 16);
     uint64_t began=gangstar_render_begin(RIO_RENDER_MATRIX,count>0?(unsigned)count:0);
     glUniformMatrix4fv(location, count, transpose, value);
     gangstar_render_end(RIO_RENDER_MATRIX,began);
 }
 void glUniform4fv_soloader(GLint location, GLsizei count, const GLfloat *value) {
+    RIO_SKIN_VALUE("4fv", location, count, value, 4);
     uint64_t began=gangstar_render_begin(RIO_RENDER_UNIFORM4,count>0?(unsigned)count:0);
     glUniform4fv(location, count, value);
     gangstar_render_end(RIO_RENDER_UNIFORM4,began);
@@ -672,6 +734,9 @@ void glDrawArrays_soloader(GLenum mode, GLint first, GLsizei count) {
     gangstar_render_end(RIO_RENDER_ARRAYS,began);
 }
 void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+#ifdef GANGSTAR_REPEAT_CENSUS
+    { void gangstar_skin_census_draw(void); gangstar_skin_census_draw(); }
+#endif
     uint64_t began=gangstar_render_begin(RIO_RENDER_ELEMENTS,count>0?(unsigned)count:0);
     glDrawElements(mode, count, type, indices);
     gangstar_render_end(RIO_RENDER_ELEMENTS,began);

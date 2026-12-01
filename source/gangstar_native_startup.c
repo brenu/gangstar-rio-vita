@@ -27,6 +27,18 @@
 #include "gangstar_texture_lod.h"
 #ifdef GANGSTAR_TEXTURE_HOT_CACHE
 void *gangstar_texture_hot_get(int archive, uint64_t offset, uint32_t size);
+#ifdef GANGSTAR_ATLAS_STREAMING
+void *gangstar_texture_hot_peek(int archive, uint64_t offset, uint32_t size);
+void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, uint32_t *length);
+// Large ETC chains the engine creates synchronously; lightmaps stream natively.
+// Car and character textures are excluded: they reload often and sit close to
+// the camera, and the engine skips their top mip (a brief blur would show).
+static int atlas_stream_candidate(const char *name, uint32_t size) {
+    if (size < 699192u || !name || strstr(name, "_lightmap") || rio_lod_car_name(name)) return 0;
+    const char *base = strrchr(name, '/'); base = base ? base + 1 : name;
+    return strncmp(base, "car_", 4) && strncmp(base, "char_", 5);
+}
+#endif
 void gangstar_texture_hot_report(void);
 void gangstar_texture_hot_preloading(int on);
 #include "gangstar_texture_hot_preload.h"
@@ -582,12 +594,35 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                         // Plain textures the engine frees and re-opens (district
                         // reflect/tile/blend atlases): serve reloads from RAM.
                         if (main && make_memory_file && !rio_lod_name(name)) {
+#ifdef GANGSTAR_ATLAS_STREAMING
+                            // Reloads still come from RAM; a miss gets a placeholder of the
+                            // entry's own small mips and a worker reads the full chain.
+                            int streamed = atlas_stream_candidate(name, entry->size);
+                            void *hot = streamed ? gangstar_texture_hot_peek(archive, entry->offset, entry->size) :
+                                gangstar_texture_hot_get(archive, entry->offset, entry->size);
+#else
                             void *hot = gangstar_texture_hot_get(archive, entry->offset, entry->size);
+#endif
                             if (hot) {
                                 uintptr_t result = make_memory_file(a, hot, entry->size, name, 1);
                                 if (*(uintptr_t *)a) return result;
                                 free(hot);
                             }
+#ifdef GANGSTAR_ATLAS_STREAMING
+                            uint32_t placeholder_length = 0;
+                            void *placeholder = streamed ?
+                                gangstar_atlas_stream_open(archive, entry->offset, entry->size, &placeholder_length) : NULL;
+                            if (placeholder) {
+#ifndef GANGSTAR_RELEASE_BUILD
+                                { void gangstar_atlas_stream_trace_open(const char *, const unsigned char *, uint32_t);
+                                  gangstar_atlas_stream_trace_open(name, placeholder, placeholder_length); }
+#endif
+                                // An unused job expires unclaimed; the engine keeps the normal path.
+                                uintptr_t result = make_memory_file(a, placeholder, placeholder_length, name, 1);
+                                if (*(uintptr_t *)a) return result;
+                                free(placeholder);
+                            }
+#endif
                         }
 #endif
                     }

@@ -123,7 +123,7 @@ static inline int rio_lod_replace_source(const char *name) {
 // Exact supported Rio DDS/ETC0 2D chain only. Retain existing compressed mips;
 // no decoding, filtering, or recompression. Unknown layouts use original data.
 static inline int rio_lod_plan_edge(const unsigned char *h, size_t size, RioTextureLod *out,unsigned edge) {
-    if(edge!=512 && edge!=1024)return 0;
+    if(edge!=256 && edge!=512 && edge!=1024)return 0;   // 256: atlas streaming placeholders
     if (size < 128) return 0;
     unsigned source_width=rio_lod_u32(h+16), source_height=rio_lod_u32(h+12);
     unsigned source=source_width>source_height?source_width:source_height;

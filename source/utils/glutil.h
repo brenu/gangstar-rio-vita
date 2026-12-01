@@ -32,6 +32,7 @@ void gangstar_hud_trace_poll(void);
 GLint glGetUniformLocation_soloader(GLuint program, const GLchar *name);
 void glUniformMatrix4fv_soloader(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value);
 void glUniform4fv_soloader(GLint location, GLsizei count, const GLfloat *value);
+void glUniform4f_soloader(GLint location, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
 void glUniform1i_soloader(GLint location, GLint value);
 void glDrawArrays_soloader(GLenum mode, GLint first, GLsizei count);
 void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const void *indices);

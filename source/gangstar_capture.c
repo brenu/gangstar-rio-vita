@@ -24,6 +24,9 @@ void gangstar_capture(unsigned frame) {
     unsigned char *compressed=malloc(compressed_size);
     if (!pixels || !scan || !compressed) goto done;
     GLint framebuffer = 0;
+#ifdef GANGSTAR_GL_QUEUE
+    { void gangstar_glq_drain(void); gangstar_glq_drain(); }
+#endif
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glReadPixels(0,0,960,544,GL_RGB,GL_UNSIGNED_BYTE,pixels);

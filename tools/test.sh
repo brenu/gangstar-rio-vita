@@ -57,6 +57,8 @@ cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -I sourc
 work/tests/gangstar_memory_relief
 cc -std=gnu11 -O1 -g -fsanitize=address,undefined -pthread -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_lightmap_pool.c -o work/tests/gangstar_lightmap_pool
 cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_spawn_gc.c -o work/tests/gangstar_spawn_gc
+cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_matrix.c -o work/tests/gangstar_matrix -lm
+work/tests/gangstar_matrix
 work/tests/gangstar_spawn_gc
 work/tests/gangstar_lightmap_pool
 cc -std=gnu11 -O1 -g -fsanitize=address,undefined -pthread -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_spill_pool.c -o work/tests/gangstar_spill_pool
@@ -158,7 +160,15 @@ work/tests/gangstar_jni_classes
 cc -std=c11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_stream_guard.c -o work/tests/gangstar_stream_guard
 work/tests/gangstar_stream_guard
 
-cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_archive_cache.c source/gangstar_archive_io.c tools/test_gangstar_shared_archive.c -Wl,--wrap=open -o work/tests/gangstar_shared_archive
+cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_archive_cache.c source/gangstar_archive_io.c tools/test_gangstar_shared_archive.c -Wl,--wrap=open -Wl,--wrap=stat -Wl,--wrap=fstat -Wl,--wrap=pread -o work/tests/gangstar_shared_archive
+cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_stream.c -o work/tests/gangstar_atlas_stream
+work/tests/gangstar_atlas_stream
+cc -std=c11 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_stream.c -o work/tests/gangstar_atlas_stream_asan
+cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/vitagl/source tools/test_vgl_ram_shader_cache.c -o work/tests/vgl_ram_shader_cache
+cc -std=c11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_height_memo.c -o work/tests/gangstar_height_memo
+work/tests/gangstar_height_memo
+work/tests/vgl_ram_shader_cache
+work/tests/gangstar_atlas_stream_asan
 work/tests/gangstar_shared_archive
 
 cc -std=c11 -O2 -Wall -Wextra -Werror -I source -I lib -pthread source/gangstar_jni_strings.c tools/test_gangstar_jni_strings.c -Wl,--wrap=calloc,--wrap=free -o work/tests/gangstar_jni_strings
@@ -227,3 +237,21 @@ python3 tools/test_gangstar_device_model.py
 python3 tools/test_gangstar_release.py
 
 python3 tools/test_gangstar_release_routes.py
+cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_vertex_xform.c -o work/tests/gangstar_vertex_xform -lm
+work/tests/gangstar_vertex_xform
+python3 tools/test_gangstar_atomics.py
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -pthread -Wall -Wextra -Werror -Wno-unused-function -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq
+work/tests/gangstar_glq
+cc -std=gnu11 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror -Wno-unused-function -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq_tsan
+work/tests/gangstar_glq_tsan
+cc -std=gnu11 -O2 -pthread -Wall -Wextra -Werror -Wno-unused-function -DGLQ_RING_BYTES=65536u -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq_big
+work/tests/gangstar_glq_big
+# Without the small-draw copy the reused "UI" array must be caught as a mismatch.
+cc -std=gnu11 -O1 -pthread -Wall -Wextra -Werror -Wno-unused-function -DGLQ_SMALL_DRAW_BYTES=0u -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq_neg
+! work/tests/gangstar_glq_neg > /dev/null
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unused-result -I source tools/test_gangstar_gpu_skin.c -o work/tests/gangstar_gpu_skin
+work/tests/gangstar_gpu_skin
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unused-result -DGANGSTAR_GPU_SKIN_LIT -I source tools/test_gangstar_gpu_skin.c -o work/tests/gangstar_gpu_skin_lit
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unused-result -I source tools/test_gangstar_gpu_skin_batch.c -o work/tests/gangstar_gpu_skin_batch
+work/tests/gangstar_gpu_skin_batch
+work/tests/gangstar_gpu_skin_lit

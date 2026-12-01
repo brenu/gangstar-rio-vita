@@ -160,13 +160,24 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
     int archive_root=!strcmp(filename,DATA_PATH "main.12030.com.gameloft.android.ANMP.GloftG4HM.obb") ||
         !strcmp(filename,DATA_PATH "patch.12136.com.gameloft.android.ANMP.GloftG4HM.obb");
     FILE *ret=NULL;
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+    uint64_t open_stage[5]={0},open_mark=sceKernelGetProcessTimeWide();
+#define RIO_OPEN_STAGE(i) do{if(archive_root){uint64_t now_=sceKernelGetProcessTimeWide();\
+        open_stage[i]+=now_-open_mark;open_mark=now_;}}while(0)
+#else
+#define RIO_OPEN_STAGE(i) do{}while(0)
+#endif
     if(archive_root && mode[0]=='r' && !strchr(mode,'+')) {
+        FILE *pooled=gangstar_archive_pool_take(filename);
+        if(pooled) { rio_file_name_set(1,(uintptr_t)pooled,filename); return pooled; }
         int fd=gangstar_archive_open_shared(filename);
+        RIO_OPEN_STAGE(0);
         if(fd==-2)ret=fopen(filename,mode);
         else if(fd>=0) {
             ret=fdopen(fd,mode);
             if(!ret){int error=errno;gangstar_archive_close(fd);errno=error;}
         }
+        RIO_OPEN_STAGE(1);
     } else ret=fopen(filename,mode);
     if(archive_root && !ret) {
         int failure=errno;
@@ -177,7 +188,9 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
             failure,descriptors,filename);
         errno=failure;
     }
+    RIO_OPEN_STAGE(4);
     ret = gangstar_archive_stream(ret, filename, mode);
+    RIO_OPEN_STAGE(2);
 #ifdef GANGSTAR_LOOSE_IO_BUFFERING
     if(ret) {
         int writable=mode[0]=='w' || mode[0]=='a' || strchr(mode,'+');
@@ -200,6 +213,11 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
         }
     }
 #endif
+    RIO_OPEN_STAGE(3);
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+    if(archive_root)gangstar_archive_note_open(open_stage);
+#endif
+#undef RIO_OPEN_STAGE
 #endif
 
     if (ret)
@@ -356,7 +374,14 @@ int stat_soloader(const char * path, stat64_bionic * buf) {
     }
 
     struct stat st;
+#ifdef USE_SCELIBC_IO
     int res = stat(path, &st);
+#else
+    // The OBBs never change: answer repeat stats without a kernel call, which
+    // otherwise waits behind other threads' archive reads (up to 70 ms seen).
+    int res = gangstar_archive_stat(path, &st);
+    if (res == -2) res = stat(path, &st);
+#endif
 
     if (res == 0)
         stat_newlib_to_bionic(&st, buf);
@@ -365,14 +390,46 @@ int stat_soloader(const char * path, stat64_bionic * buf) {
     return res;
 }
 
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+// Diagnostic: where a guest fclose spends its time (frame thread only).
+static struct { uint64_t name, forget, close, worst; unsigned calls, slow; } close_timing;
+void gangstar_close_report(void) {
+    if (!close_timing.calls) return;
+    l_info("RIO_CLOSE calls=%u slow_1ms=%u name_us=%llu forget_us=%llu fclose_us=%llu worst_us=%llu",
+        close_timing.calls, close_timing.slow, (unsigned long long)close_timing.name,
+        (unsigned long long)close_timing.forget, (unsigned long long)close_timing.close,
+        (unsigned long long)close_timing.worst);
+    memset(&close_timing, 0, sizeof(close_timing));
+}
+#endif
 int fclose_soloader(FILE * f) {
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+    int timed = gangstar_wait_is_main();
+    uint64_t t0 = timed ? sceKernelGetProcessTimeWide() : 0;
+#endif
     rio_file_name_clear(1,(uintptr_t)f);
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+    uint64_t t1 = timed ? sceKernelGetProcessTimeWide() : 0;
+#endif
 #ifdef USE_SCELIBC_IO
     int ret = sceLibcBridge_fclose(f);
 #else
+    // A shared OBB stream is kept for the next open instead of closed.
+    int pooled = gangstar_archive_pool_put(f);
     // fdopen may transfer ownership of a cached descriptor to a newlib FILE.
-    gangstar_archive_forget(gangstar_archive_fileno(f));
-    int ret = fclose(f);
+    if (!pooled) gangstar_archive_forget(gangstar_archive_fileno(f));
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+    uint64_t t2 = timed ? sceKernelGetProcessTimeWide() : 0;
+#endif
+    int ret = pooled ? 0 : fclose(f);
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
+    if (timed) {
+        uint64_t t3 = sceKernelGetProcessTimeWide(), total = t3 - t0;
+        close_timing.name += t1 - t0; close_timing.forget += t2 - t1; close_timing.close += t3 - t2;
+        ++close_timing.calls; if (total >= 1000) ++close_timing.slow;
+        if (total > close_timing.worst) close_timing.worst = total;
+    }
+#endif
 #endif
 
     l_debug("fclose(%p): %i", f, ret);

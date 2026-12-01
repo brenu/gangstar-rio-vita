@@ -114,7 +114,33 @@ int main(void) {
     assert(!pthread_join(blocked, NULL)); assert(!pthread_join(probe, NULL));
     assert(independent);
     assert(rio_archive_cache_read(&cache, 0, length, NULL, 1, 0, backing, &a) == -1 && errno == EFAULT);
+
+    // Protected range: hot small reads survive a flood of other reads, within the limit.
+    {
+        const uint64_t base = UINT64_C(919706398), end = UINT64_C(964450762);
+        rio_archive_cache_protect(&cache, 0, base, end, 4);
+        struct Source p = {.archive = 0};
+        check(&p, base + 100, 1000); check(&p, base + 5 * RIO_CACHE_BLOCK_SIZE + 7, 1000);
+        (void)rio_archive_cache_stats(&cache);
+        for (unsigned i = 0; i < 3 * cache.block_count; ++i)      // district-load flood
+            check(&p, UINT64_C(1500000000) + (uint64_t)i * RIO_CACHE_BLOCK_SIZE, 512);
+        unsigned before = p.calls;
+        check(&p, base + 100, 1000); check(&p, base + 5 * RIO_CACHE_BLOCK_SIZE + 7, 1000);
+        assert(p.calls == before);                                // both still cached
+        RioArchiveStats st = rio_archive_cache_stats(&cache);
+        assert(st.protected_hit_bytes == 2000 && st.protected_miss_bytes == 0);
+        // More protected blocks than the limit: the oldest give way, never the whole cache.
+        for (unsigned i = 0; i < 12; ++i) check(&p, base + (uint64_t)(20 + i) * RIO_CACHE_BLOCK_SIZE, 100);
+        for (unsigned i = 0; i < 3 * cache.block_count; ++i)
+            check(&p, UINT64_C(1600000000) + (uint64_t)i * RIO_CACHE_BLOCK_SIZE, 512);
+        st = rio_archive_cache_stats(&cache);
+        assert(st.protected_blocks <= 5 && st.protected_blocks >= 4);
+        // Unprotected reads still use the rest of the cache normally.
+        check(&p, UINT64_C(1700000000), 512); before = p.calls;
+        check(&p, UINT64_C(1700000000) + 600, 512); assert(p.calls == before);
+        rio_archive_cache_protect(&cache, 0, 0, 0, 0);
+    }
     pthread_cond_destroy(&cache.changed);
     pthread_mutex_destroy(&cache.lock); free(memory);
-    puts("Archive cache: byte accuracy, boundaries, shared handles, archive isolation, EOF, short reads, EINTR, failed fills, LRU and concurrency passed");
+    puts("Archive cache: byte accuracy, boundaries, shared handles, archive isolation, EOF, short reads, EINTR, failed fills, LRU, protected range within its limit and concurrency passed");
 }

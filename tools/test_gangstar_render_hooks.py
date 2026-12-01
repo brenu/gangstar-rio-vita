@@ -16,6 +16,8 @@ static void sink(const char *format,...){(void)format;}
 '''+src+r'''
 typedef unsigned GLuint,GLenum;typedef int GLint,GLsizei;typedef char GLchar;typedef float GLfloat;typedef unsigned char GLboolean;
 static unsigned native_calls;
+#define RIO_SKIN_LOCATION(p, n, l) ((void)0)
+#define RIO_SKIN_VALUE(k, l, c, v, f) ((void)0)
 static GLint glGetUniformLocation(GLuint p,const GLchar *n){assert(p==7 && n[0]=='x');++native_calls;return 77;}
 static void glUniformMatrix4fv(GLint l,GLsizei c,GLboolean t,const GLfloat *v){assert(l==2 && c==1 && t==0 && *v==3);++native_calls;}
 static void glUniform4fv(GLint l,GLsizei c,const GLfloat *v){assert(l==2 && c==1 && *v==3);++native_calls;}

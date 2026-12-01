@@ -91,6 +91,17 @@ const unsigned int __page_size = PAGE_SIZE;
 // silently claim to render correctly.
 // The engine also loads core GLES functions through EGL. Keep those calls
 // on the same diagnostic wrappers without advertising unsupported extensions.
+#ifdef GANGSTAR_ATLAS_STREAMING
+void gangstar_atlas_stream_deleted(int count, const unsigned *names);
+// A pending atlas swap must never target a deleted (and reusable) texture name.
+static void gangstar_delete_textures(GLsizei count, const GLuint *names) {
+    gangstar_atlas_stream_deleted((int)count, (const unsigned *)names);
+    glDeleteTextures(count, names);
+}
+#define RIO_DELETE_TEXTURES gangstar_delete_textures
+#else
+#define RIO_DELETE_TEXTURES glDeleteTextures
+#endif
 static void *gangstar_egl_get_proc_address(const char *name) {
     if (!name) return NULL;
     void *real = (void *)eglGetProcAddress(name);
@@ -98,6 +109,7 @@ static void *gangstar_egl_get_proc_address(const char *name) {
     if (!strcmp(name, "glGetUniformLocation")) return (void *)glGetUniformLocation_soloader;
     if (!strcmp(name, "glUniformMatrix4fv")) return (void *)glUniformMatrix4fv_soloader;
     if (!strcmp(name, "glUniform4fv")) return (void *)glUniform4fv_soloader;
+    if (!strcmp(name, "glUniform4f")) return (void *)glUniform4f_soloader;
     if (!strcmp(name, "glUniform1i")) return (void *)glUniform1i_soloader;
     if (!strcmp(name, "glDrawArrays")) return (void *)glDrawArrays_soloader;
     if (!strcmp(name, "glDrawElements")) return (void *)glDrawElements_soloader;
@@ -108,6 +120,7 @@ static void *gangstar_egl_get_proc_address(const char *name) {
     if (!strcmp(name, "glTexImage2D")) return (void *)gangstar_tex_image;
     if (!strcmp(name, "glTexSubImage2D")) return (void *)gangstar_tex_sub_image;
     if (!strcmp(name, "glCompressedTexImage2D")) return (void *)gangstar_compressed_tex_image;
+    if (!strcmp(name, "glDeleteTextures")) return (void *)RIO_DELETE_TEXTURES;
     if (!strcmp(name, "glVertexAttribPointer")) return (void *)glVertexAttribPointer_soloader;
     return real;
 }
@@ -730,6 +743,9 @@ extern const short *BIONIC_toupper_tab_;
 static FILE __sF_fake[3];
 
 void *dlsym_soloader(void * handle, const char * symbol);
+#ifdef GANGSTAR_REPEAT_CENSUS
+void gangstar_assert2_log(const char *, int, const char *, const char *);
+#endif
 
 so_default_dynlib default_dynlib[] = {
         { "statfs", (uintptr_t)&gangstar_statfs },
@@ -818,7 +834,11 @@ so_default_dynlib default_dynlib[] = {
         { "__stack_chk_guard", (uintptr_t)&__stack_chk_guard },
         { "__swbuf", (uintptr_t)&__swbuf },
         { "__system_property_get", (uintptr_t)&__system_property_get_soloader },
+#ifdef GANGSTAR_REPEAT_CENSUS
+        { "__assert2", (uintptr_t)&gangstar_assert2_log }, // diagnostic: log failing engine assertions
+#else
         { "__assert2", (uintptr_t)&ret0 }, // TODO: stub/impl
+#endif
         { "dl_unwind_find_exidx", (uintptr_t)&ret0 }, // TODO: stub/impl
 
 
@@ -1177,7 +1197,7 @@ so_default_dynlib default_dynlib[] = {
         { "glDeleteRenderbuffers", (uintptr_t)&glDeleteRenderbuffers },
         { "glDeleteRenderbuffersOES", (uintptr_t)&glDeleteRenderbuffers },
         { "glDeleteShader", (uintptr_t)&glDeleteShader },
-        { "glDeleteTextures", (uintptr_t)&glDeleteTextures },
+        { "glDeleteTextures", (uintptr_t)&RIO_DELETE_TEXTURES },
         { "glDepthFunc", (uintptr_t)&glDepthFunc },
         { "glDepthMask", (uintptr_t)&glDepthMask },
         { "glDepthRangef", (uintptr_t)&glDepthRangef },
@@ -1367,7 +1387,7 @@ so_default_dynlib default_dynlib[] = {
         { "glUniform3fv", (uintptr_t)&glUniform3fv },
         { "glUniform3iv", (uintptr_t)&glUniform3iv },
         { "glUniform4i", (uintptr_t)&glUniform4i },
-        { "glUniform4f", (uintptr_t)&glUniform4f },
+        { "glUniform4f", (uintptr_t)&glUniform4f_soloader },
         { "glUniform4fv", (uintptr_t)&glUniform4fv_soloader },
         { "glUniform4iv", (uintptr_t)&glUniform4iv },
         { "glUniformMatrix2fv", (uintptr_t)&glUniformMatrix2fv },

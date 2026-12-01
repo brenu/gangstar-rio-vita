@@ -1,4 +1,7 @@
 #include "gangstar_memory_relief.h"
+#ifdef GANGSTAR_GL_QUEUE
+#include "gangstar_glq.h"
+#endif
 #include "gangstar_lightmap_pool.h"
 #include "gangstar_spill_pool.h"
 #include "gangstar_jni_strings.h"
@@ -224,16 +227,26 @@ static int gangstar_main(void) {
         gangstar_asset_frame();
 #endif
         gangstar_wait_frame();
+#ifdef GANGSTAR_REPEAT_CENSUS
+        { void gangstar_repeat_census_frame(void); gangstar_repeat_census_frame(); }
+#endif
         gangstar_native_startup_frame();
         gangstar_native_reuse_frame(frame);
         gangstar_archive_frame(frame);
+#ifdef GANGSTAR_ATLAS_STREAMING
+        { void gangstar_atlas_stream_frame(void); gangstar_atlas_stream_frame(); }
+#endif
         gangstar_hud_trace_poll();
         gangstar_java_poll();
         if (frame) controls_poll();
         gangstar_controls_poll();
         // q.java resets alpha as well as RGB before every native frame.
+#ifdef GANGSTAR_GL_QUEUE
+        gangstar_glq_clear(0.0f, 0.0f, 0.0f, 0.0f, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+#else
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+#endif
 #ifndef GANGSTAR_RELEASE_BUILD
         uint64_t step_begin = sceKernelGetProcessTimeWide();
 #endif
@@ -324,6 +337,15 @@ static int gangstar_main(void) {
             uint64_t report_begin=sceKernelGetProcessTimeWide();
             unsigned fps = gangstar_perf_fps10(&sample);
             gangstar_native_phase_window_report();
+#ifdef GANGSTAR_GL_CENSUS
+            { void gangstar_gl_census_report(unsigned); gangstar_gl_census_report(sample.frames); }
+#endif
+#ifdef GANGSTAR_GL_QUEUE
+            gangstar_glq_report();
+#endif
+#ifdef GANGSTAR_REPEAT_CENSUS
+            { void gangstar_repeat_census_report(void); gangstar_repeat_census_report(); }
+#endif
             // CPU the game thread actually ran per frame. Near work_us means
             // CPU-bound; well below it means it waited (GPU, locks, I/O).
             SceKernelThreadInfo cpu_info = {.size = sizeof(cpu_info)};
@@ -402,6 +424,16 @@ static int gangstar_main(void) {
                 (unsigned)strings.live,(unsigned)strings.bytes,(unsigned)strings.created,
                 (unsigned)strings.destroyed,(unsigned)strings.globals,(unsigned)strings.pins);
             gangstar_archive_report();
+            { void gangstar_close_report(void); gangstar_close_report(); }
+#if defined(GANGSTAR_HEIGHT_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
+            { void gangstar_height_memo_report(void); gangstar_height_memo_report(); }
+#endif
+            { void vglRamShaderStats(unsigned *, unsigned *, unsigned *, unsigned *);
+              unsigned hits, misses, entries, bytes; vglRamShaderStats(&hits, &misses, &entries, &bytes);
+              l_info("RIO_SHADER_RAM hits=%u misses=%u entries=%u bytes=%u", hits, misses, entries, bytes); }
+#ifdef GANGSTAR_ATLAS_STREAMING
+            { void gangstar_atlas_stream_report(void); gangstar_atlas_stream_report(); }
+#endif
             gangstar_native_reuse_report();
             gangstar_audio_report();
             gangstar_audio_output_report();
@@ -410,6 +442,9 @@ static int gangstar_main(void) {
             last_report_us=sceKernelGetProcessTimeWide()-report_begin;
         }
         if (frame == 0 || frame == 29 || frame == 299) {
+#ifdef GANGSTAR_GL_QUEUE
+            gangstar_glq_drain();
+#endif
             GLenum error = glGetError();
             l_success("Gangstar rendered frame %u; GL error=0x%x", frame + 1, error);
             struct mallinfo memory = mallinfo();

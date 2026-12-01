@@ -38,6 +38,9 @@ extern "C"
 #include "gangstar_iap_offline.h"
 #include "gangstar_device_model.h"
 #include "gangstar_spawn_gc.h"
+#include "gangstar_matrix.h"
+void gangstar_vertex_xform_install(void);
+void gangstar_atomics_install(void);
 #ifdef GANGSTAR_VITA_PERF_PROFILE
 void gangstar_vita_profile_apply(unsigned char *profile);
 #endif
@@ -472,6 +475,38 @@ static void gangstar_debug_console_guard(void) {
     l_info("Gangstar: debug console keys disabled");
 }
 
+#ifdef GANGSTAR_NEON_MATRIX
+static void gangstar_matrix_guard(void) {
+    uintptr_t mult34 = so_symbol(&so_mod, "_ZNK6glitch4core6detail12CMatrix4BaseIfE6mult34ERKS3_RS3_");
+    static const uint32_t expected[] = {0xe92d4010, 0xe1a04002, 0xe5d02040, 0xe3520000};
+    if (!mult34 || memcmp((void *)mult34, expected, sizeof(expected))) {
+        l_warn("Gangstar: matrix mult34 layout not recognised; left scalar");
+        return;
+    }
+#ifndef GANGSTAR_RELEASE_BUILD
+    {
+        // Per-call cost of the engine's version against ours, before hooking.
+        typedef void *(*Mult34)(const void *, const void *, void *);
+        static GangstarMatrix4 m[3];
+        for (unsigned i = 0; i < 16; ++i) { m[0].m[i] = 0.25f * (float)i + 1.0f; m[1].m[i] = 1.5f - 0.125f * (float)i; }
+        Mult34 engine = (Mult34)mult34;
+        uint64_t began = sceKernelGetProcessTimeWide();
+        for (unsigned i = 0; i < 100000; ++i) { engine(&m[0], &m[1], &m[2]); m[0].m[12] = m[2].m[13] * 0.5f; }
+        uint64_t engine_us = sceKernelGetProcessTimeWide() - began;
+        float engine_check = m[2].m[14];
+        for (unsigned i = 0; i < 16; ++i) m[0].m[i] = 0.25f * (float)i + 1.0f;
+        began = sceKernelGetProcessTimeWide();
+        for (unsigned i = 0; i < 100000; ++i) { gangstar_matrix_mult34(&m[0], &m[1], &m[2]); m[0].m[12] = m[2].m[13] * 0.5f; }
+        uint64_t neon_us = sceKernelGetProcessTimeWide() - began;
+        l_info("RIO_MATRIX_BENCH calls=100000 engine_us=%llu neon_us=%llu engine_last=%f neon_last=%f",
+            (unsigned long long)engine_us, (unsigned long long)neon_us, (double)engine_check, (double)m[2].m[14]);
+    }
+#endif
+    hook_addr(mult34, (uintptr_t)gangstar_matrix_mult34);
+    l_info("Gangstar: matrix mult34 vectorised");
+}
+#endif
+
 static int gangstar_spawn_gc_vtable(const void *vtable) {
     uintptr_t address = (uintptr_t)vtable;
     if (address & 3) return 0;
@@ -510,6 +545,26 @@ void so_patch(void) {
     gangstar_review_popup_guard();
     gangstar_spawn_gc_guard();
     gangstar_debug_console_guard();
+#ifdef GANGSTAR_NEON_MATRIX
+    gangstar_matrix_guard();
+#endif
+#ifdef GANGSTAR_NEON_VERTEX_XFORM
+    gangstar_vertex_xform_install();
+#endif
+#ifdef GANGSTAR_DIRECT_ATOMICS
+    gangstar_atomics_install();
+#endif
+#ifdef GANGSTAR_REPEAT_CENSUS
+    { void gangstar_repeat_census_install(void); gangstar_repeat_census_install(); }
+#endif
+#if defined(GANGSTAR_GPU_SKINNING) && !defined(GANGSTAR_REPEAT_CENSUS)
+    // The census already wraps overrideVertexStreams and applies the same guard.
+    { void gangstar_gpu_skin_batch_install(void); gangstar_gpu_skin_batch_install(); }
+#endif
+#if defined(GANGSTAR_HEIGHT_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
+    // The census wraps the same function; the memo is installed only without it.
+    { void gangstar_height_memo_install(void); gangstar_height_memo_install(); }
+#endif
     gangstar_iap_offline_install();
 #ifdef GANGSTAR_HIDE_TOUCH_BUTTONS
 	gangstar_hide_touch_buttons();

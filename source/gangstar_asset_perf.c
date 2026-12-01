@@ -1,3 +1,9 @@
+#ifdef GANGSTAR_ATLAS_STREAMING
+#include <stdint.h>
+void gangstar_atlas_stream_uploaded(unsigned level, unsigned format, uint32_t bytes, const void *data, unsigned bound);
+void gangstar_atlas_stream_trace_upload(unsigned level, unsigned format, unsigned width, unsigned height,
+    uint32_t bytes, const void *data, unsigned bound);
+#endif
 #include "gangstar_asset_perf.h"
 #include "utils/logger.h"
 #include <psp2/kernel/processmgr.h>
@@ -206,6 +212,17 @@ void gangstar_compressed_tex_image(GLenum target, GLint level, GLenum format, GL
     uint64_t began = start();
     discard_stale_gl_error("glCompressedTexImage2D");
     glCompressedTexImage2D(target, level, format, width, height, border, size, data);
+#ifdef GANGSTAR_ATLAS_STREAMING
+#ifndef GANGSTAR_RELEASE_BUILD
+    { GLint traced = 0; glGetIntegerv(GL_TEXTURE_BINDING_2D, &traced);
+      gangstar_atlas_stream_trace_upload((unsigned)level, format, (unsigned)width, (unsigned)height,
+          size > 0 ? (uint32_t)size : 0, data, (unsigned)traced); }
+#endif
+    if (!level && format == 0x8d64 && target == GL_TEXTURE_2D && size > 0) {
+        GLint bound = 0; glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        gangstar_atlas_stream_uploaded(0, format, (uint32_t)size, data, (unsigned)bound);
+    }
+#endif
     texture_level(began, level, width, height);
     uint64_t elapsed=finish(RIO_ASSET_TEXTURE,began,size>0?(uint64_t)size:0);(void)elapsed;
     if(format!=0x8d64) {

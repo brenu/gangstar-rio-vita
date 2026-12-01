@@ -12,6 +12,7 @@ static uint64_t gangstar_test_began;
 uint64_t gangstar_render_begin(unsigned kind,unsigned work){assert(kind>=RIO_RENDER_MATRIX && kind<=RIO_RENDER_UNIFORM1);(void)work;++timed_begin;return ++gangstar_test_began;}
 void gangstar_render_end(unsigned kind,uint64_t began){assert(kind>=RIO_RENDER_MATRIX && kind<=RIO_RENDER_UNIFORM1 && began==gangstar_test_began);++timed_end;}
 typedef int GLint;typedef int GLsizei;typedef unsigned char GLboolean;typedef float GLfloat;
+#define RIO_SKIN_VALUE(k, l, c, v, f) ((void)0)
 struct HudUniform {int count,transpose,values;float value[16];};
 static struct HudUniform entry;static void *hud_trace;static unsigned queries,matrices,vectors,integers;
 static const void *forwarded;static int forwarded_location,forwarded_count,forwarded_transpose,forwarded_integer;

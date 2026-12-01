@@ -49,7 +49,7 @@ int main(void){
 '''
 p=Path('work/tests/vertex_scratch.c');p.write_text(prefix+s[a:b]+main)
 for sanitize in (False,True):
- cmd=['cc','-std=c11','-O1' if sanitize else '-O2','-Wall','-Wextra','-Werror','-pthread','-I','source']
+ cmd=['cc','-std=c11','-O1' if sanitize else '-O2','-Wall','-Wextra','-Werror','-pthread','-DGANGSTAR_RELEASE_BUILD','-I','source']
  if sanitize:cmd+=['-fsanitize=address,undefined']
  subprocess.run(cmd+[str(p),'-o','work/tests/vertex_scratch'],check=True)
  subprocess.run(['work/tests/vertex_scratch'],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})

@@ -12,6 +12,17 @@ static RioScratchRegistry registry,retired;
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static atomic_int ready;
 static unsigned additions,removals,hits,retired_hits;
+#ifndef GANGSTAR_RELEASE_BUILD
+static atomic_uint generation;
+unsigned gangstar_vertex_scratch_generation(void) {return atomic_load_explicit(&generation,memory_order_relaxed);}
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/clib.h>
+#include <stdlib.h>
+int gangstar_wait_is_main(void);
+// Native temporary heap volume: sizing for a frame-lifetime GPU ring.
+static struct {uint64_t bytes;unsigned calls,main_calls,outside;size_t live,peak_live,frame,peak_frame;} heap_stats;
+#endif
 static uintptr_t (*original_alloc)(uintptr_t,int);
 static void (*original_release)(uintptr_t,uintptr_t);
 void gangstar_vertex_snapshot_failure(unsigned reason,const void *source,size_t bytes,
@@ -22,7 +33,17 @@ void gangstar_vertex_snapshot_failure(unsigned reason,const void *source,size_t 
 static uintptr_t tracked_process_alloc(uintptr_t heap,int bytes) {
  uintptr_t result=original_alloc(heap,bytes);
  if(result && bytes>0) {
-  pthread_mutex_lock(&lock);rio_scratch_add(&registry,result,(size_t)bytes);++additions;pthread_mutex_unlock(&lock);
+  pthread_mutex_lock(&lock);rio_scratch_add(&registry,result,(size_t)bytes);++additions;
+#ifndef GANGSTAR_RELEASE_BUILD
+  atomic_fetch_add_explicit(&generation,1,memory_order_relaxed);
+  const uintptr_t *bounds=(const uintptr_t *)heap;
+  ++heap_stats.calls;heap_stats.bytes+=(unsigned)bytes;
+  if(gangstar_wait_is_main())++heap_stats.main_calls;
+  if(result<bounds[0] || result>=bounds[1])++heap_stats.outside;
+  heap_stats.live+=(unsigned)bytes;if(heap_stats.live>heap_stats.peak_live)heap_stats.peak_live=heap_stats.live;
+  heap_stats.frame+=(unsigned)bytes;
+#endif
+  pthread_mutex_unlock(&lock);
  }
  return result;
 }
@@ -42,10 +63,16 @@ static void tracked_process_release(uintptr_t heap,uintptr_t pointer) {
    rio_scratch_add(&retired,pointer,end-pointer);
   }
  }
+#ifndef GANGSTAR_RELEASE_BUILD
+ {uintptr_t end=0;if(rio_scratch_lookup(&registry,pointer,&end)>0 && end-pointer<=heap_stats.live)heap_stats.live-=end-pointer;}
+#endif
  rio_scratch_remove(&registry,pointer);++removals;pthread_mutex_unlock(&lock);
  original_release(heap,pointer);
 }
+int gangstar_glq_owns(uintptr_t,uintptr_t *) __attribute__((weak));
 int gangstar_vertex_extra_range(uintptr_t pointer,uintptr_t *end) {
+ // GL worker copies live in normal cached memory: the GPU must never read them in place.
+ if(gangstar_glq_owns && pointer && gangstar_glq_owns(pointer,end))return 1;
  if(!atomic_load_explicit(&ready,memory_order_acquire))return -1;
  pthread_mutex_lock(&lock);
  int result=rio_scratch_lookup(&registry,pointer,end);
@@ -54,14 +81,73 @@ int gangstar_vertex_extra_range(uintptr_t pointer,uintptr_t *end) {
  pthread_mutex_unlock(&lock);return result;
 }
 void gangstar_vertex_scratch_frame_end(void) {
- pthread_mutex_lock(&lock);retired=(RioScratchRegistry){0};pthread_mutex_unlock(&lock);
+ pthread_mutex_lock(&lock);retired=(RioScratchRegistry){0};
+#ifndef GANGSTAR_RELEASE_BUILD
+ if(heap_stats.frame>heap_stats.peak_frame)heap_stats.peak_frame=heap_stats.frame;
+ heap_stats.frame=0;
+#endif
+ pthread_mutex_unlock(&lock);
 }
 void gangstar_vertex_scratch_report(void) {
  pthread_mutex_lock(&lock);
  unsigned live=registry.count,peak=registry.peak,overflow=registry.overflow,a=additions,r=removals,h=hits,rh=retired_hits;
  additions=removals=hits=retired_hits=0;pthread_mutex_unlock(&lock);
  l_info("RIO_VERTEX_SCRATCH_TRACK ready=%u live=%u peak=%u overflow=%u allocated=%u released=%u hits=%u retired_hits=%u",atomic_load(&ready),live,peak,overflow,a,r,h,rh);
+#ifndef GANGSTAR_RELEASE_BUILD
+ pthread_mutex_lock(&lock);typeof(heap_stats) hs=heap_stats;
+ heap_stats.bytes=0;heap_stats.calls=heap_stats.main_calls=heap_stats.outside=0;heap_stats.peak_live=heap_stats.live;heap_stats.peak_frame=0;
+ pthread_mutex_unlock(&lock);
+ l_info("RIO_SCRATCH_HEAP calls=%u main_calls=%u outside_heap=%u bytes=%llu peak_live=%u peak_frame_bytes=%u",
+  hs.calls,hs.main_calls,hs.outside,(unsigned long long)hs.bytes,(unsigned)hs.peak_live,(unsigned)hs.peak_frame);
+ extern void vglGetSnapshotDupStats(uint64_t *,uint64_t *,uint64_t *) __attribute__((weak));
+ if(vglGetSnapshotDupStats) {
+  uint64_t spans,same,unchanged;vglGetSnapshotDupStats(&spans,&same,&unchanged);
+  l_info("RIO_SNAPSHOT_DUP spans=%llu repeated_bytes=%llu repeated_unchanged_bytes=%llu",
+   (unsigned long long)spans,(unsigned long long)same,(unsigned long long)unchanged);
+ }
+#endif
 }
+#ifndef GANGSTAR_RELEASE_BUILD
+/* Copy cost by destination memory type, for the snapshot path: vitaGL's pools
+ * are uncached (USER_RW_UNCACHE, PHYCONT_NC); a cached GPU ring would need a
+ * cache writeback (kuKernelFlushCaches) before the GPU reads it. */
+static uint64_t bench_copy(void *dst,const void *src,size_t bytes,int flush,unsigned rounds) {
+ uint64_t began=sceKernelGetProcessTimeWide();
+ for(unsigned i=0;i<rounds;++i){sceClibMemcpy(dst,src,bytes);if(flush)kuKernelFlushCaches(dst,bytes);}
+ return (sceKernelGetProcessTimeWide()-began)/rounds;
+}
+
+static void *bench_block(unsigned type,size_t size,SceUID *uid) {
+ void *base=NULL;*uid=sceKernelAllocMemBlock("rio_copy_bench",type,size,NULL);
+ if(*uid<0 || sceKernelGetMemBlockBase(*uid,&base)<0){if(*uid>=0)sceKernelFreeMemBlock(*uid);*uid=-1;return NULL;}
+ return base;
+}
+static void gangstar_copy_bench(void) {
+ const size_t bytes=256u*1024u,block=1024u*1024u;const unsigned rounds=16;
+ uint8_t *src=malloc(bytes);if(!src)return;
+ for(size_t i=0;i<bytes;++i)src[i]=(uint8_t)(i*131u);
+ SceUID cached_id,uncached_id,phycont_id,cdram_id;
+ void *cached=bench_block(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW,block,&cached_id);
+ void *uncached=bench_block(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,block,&uncached_id);
+ void *phycont=bench_block(SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW,block,&phycont_id);
+ void *cdram=bench_block(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,256u*1024u*4u,&cdram_id);
+ uint64_t t_cdram=0;
+ uint64_t t_cached=0,t_flush=0,t_uncached=0,t_phycont=0,t_read=0;
+ if(cached){bench_copy(cached,src,bytes,0,1);t_cached=bench_copy(cached,src,bytes,0,rounds);t_flush=bench_copy(cached,src,bytes,1,rounds);}
+ if(uncached){t_uncached=bench_copy(uncached,src,bytes,0,rounds);t_read=bench_copy(src,uncached,bytes,0,rounds);}
+ if(phycont)t_phycont=bench_copy(phycont,src,bytes,0,rounds);
+ if(cdram)t_cdram=bench_copy(cdram,src,bytes,0,rounds);
+ if(cached_id>=0)sceKernelFreeMemBlock(cached_id);
+ if(uncached_id>=0)sceKernelFreeMemBlock(uncached_id);
+ if(phycont_id>=0)sceKernelFreeMemBlock(phycont_id);
+ if(cdram_id>=0)sceKernelFreeMemBlock(cdram_id);
+ free(src);
+ l_info("RIO_COPY_BENCH bytes=%u to_cached_us=%llu to_cached_flushed_us=%llu to_uncached_us=%llu to_phycont_nc_us=%llu from_uncached_us=%llu",
+  (unsigned)bytes,(unsigned long long)t_cached,(unsigned long long)t_flush,(unsigned long long)t_uncached,
+  (unsigned long long)t_phycont,(unsigned long long)t_read);
+ l_info("RIO_COPY_BENCH2 to_cdram_us=%llu",(unsigned long long)t_cdram);
+}
+#endif
 void gangstar_vertex_scratch_install(void) {
  uintptr_t alloc=so_symbol(&so_mod,"_ZN6glitch4core18CProcessBufferHeap5allocEi");
  uintptr_t release=so_symbol(&so_mod,"_ZN6glitch4core18CProcessBufferHeap7releaseEPv");
@@ -85,4 +171,7 @@ void gangstar_vertex_scratch_install(void) {
  hook_addr(release,(uintptr_t)tracked_process_release);kuKernelFlushCaches((void *)release,8);
  atomic_store_explicit(&ready,1,memory_order_release);
  l_info("Vertex scratch tracking: native temporary allocations/releases installed");
+#ifndef GANGSTAR_RELEASE_BUILD
+ gangstar_copy_bench();
+#endif
 }

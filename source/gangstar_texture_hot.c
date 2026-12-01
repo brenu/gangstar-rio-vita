@@ -87,6 +87,29 @@ void *gangstar_texture_hot_get(int archive, uint64_t offset, uint32_t size) {
     return data;                                          // not retained: hand over the read
 }
 
+// Hit only: never reads the archive (atlas streaming handles misses off-thread).
+void *gangstar_texture_hot_peek(int archive, uint64_t offset, uint32_t size) {
+    if (archive < 0 || archive > 1 || !rio_hot_eligible(size)) return NULL;
+    RioHotKey key = {archive, offset, size};
+    rio_hot_trim(&hot, RIO_HOT_LIMIT, heap_used());
+    RioHotEntry *entry = rio_hot_find(&hot, key);
+    if (!entry) { rio_hot_note_open(&hot, key); return NULL; }
+    void *copy = malloc(size);
+    if (!copy) return NULL;
+    memcpy(copy, entry->data, size); ++hot.hits;
+    return copy;
+}
+// A full entry read elsewhere: keep it for the next reopen. Takes ownership of
+// `data` when it returns 1; otherwise the caller still owns it.
+int gangstar_texture_hot_offer(int archive, uint64_t offset, uint32_t size, void *data) {
+    if (archive < 0 || archive > 1 || !data || !rio_hot_eligible(size)) return 0;
+    RioHotKey key = {archive, offset, size};
+    if (rio_hot_find(&hot, key)) return 0;
+    size_t used = heap_used();
+    if (used > RIO_HOT_HEAP_WATERMARK - size) { ++hot.refused; return 0; }
+    return rio_hot_store(&hot, key, data, used);
+}
+
 size_t gangstar_texture_hot_relieve(size_t bytes) {
     size_t before = hot.bytes;
     rio_hot_trim(&hot, before > bytes ? before - bytes : 0, 0);

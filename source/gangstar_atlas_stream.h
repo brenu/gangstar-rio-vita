@@ -1,0 +1,153 @@
+/* Atlas streaming (GANGSTAR_ATLAS_STREAMING).
+ *
+ * World atlases (2048x2048 ETC1 DDS chains, 2.8 MB) are created synchronously
+ * on the frame thread by CColladaFactory::createImage. The engine has no
+ * low-res path for them (only lightmaps stream), and a district burst asks for
+ * ~10 MB/s, about the card's read speed, so read-ahead cannot hide it.
+ *
+ * On a frame-thread open the engine instead gets a placeholder: the file's own
+ * 256x256-and-smaller mips (one ~44 KB read from the tail of the entry). A
+ * worker reads the full entry; the frame thread then re-uploads the full chain
+ * into the same GL texture. Final pixels are the original data.
+ *
+ * The GL texture is identified by content: the first upload of a placeholder's
+ * level 0 carries our bytes (a hash of the whole level), and the texture bound
+ * at that moment is the one. Some textures have the engine skip their top mip
+ * (characters, seen on hardware 28 Nov 2026): then the first upload carries our
+ * level 1, and the swap skips the same top level. A glDeleteTextures of that
+ * name cancels the swap. */
+#ifndef GANGSTAR_ATLAS_STREAM_H
+#define GANGSTAR_ATLAS_STREAM_H
+#include "gangstar_texture_lod.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#define RIO_ATLAS_EDGE 256u
+#define RIO_ATLAS_SLOTS 32u
+#define RIO_ATLAS_READY_MAX 3u          // full-size buffers waiting for a swap
+#define RIO_ATLAS_SIGNATURE 32u
+#define RIO_ATLAS_FORMAT 0x8d64u        // GL_ETC1_RGB8_OES
+#define RIO_ATLAS_UNCLAIMED_US 4000000u // unclaimed: drop the full data, keep the record
+#define RIO_ATLAS_PARK_US 120000000u    // a parked record stays claimable this long
+
+// PARKED: placeholder not uploaded yet (the engine may upload lazily). No data
+// is held; a later claim queues the full read again.
+enum { RIO_ATLAS_FREE, RIO_ATLAS_QUEUED, RIO_ATLAS_READING, RIO_ATLAS_READY, RIO_ATLAS_FAILED, RIO_ATLAS_PARKED };
+
+typedef struct {
+    int state, cancelled, archive;
+    uint32_t offset, size;
+    unsigned gl;                        // 0 until the placeholder's upload is seen
+    uint64_t born_us, claimed_us;
+    unsigned char header[128];          // original header: the full chain to upload
+    unsigned char signature[RIO_ATLAS_SIGNATURE];
+    uint32_t signature_level_bytes;     // placeholder level-0 size
+    uint64_t hash[2];                   // whole placeholder level 0 and level 1
+    uint32_t level_bytes[2];
+    unsigned drop;                      // top levels the engine skipped (from the claim)
+    unsigned char *data;                // full entry once READY (owned)
+} RioAtlasJob;
+
+typedef struct {
+    RioAtlasJob jobs[RIO_ATLAS_SLOTS];
+    unsigned opened, claimed, swapped, cancelled, expired, failed, busy, ineligible, parked, late_claims, unmatched;
+    uint64_t claim_wait_max_us;
+} RioAtlasTable;
+
+// Level geometry of a validated chain (header from rio_lod_plan_edge's rules).
+static inline uint32_t rio_atlas_level_bytes(uint32_t width, uint32_t height) {
+    return ((width + 3) / 4) * ((height + 3) / 4) * 8;
+}
+
+// A placeholder plan for an entry, or 0 when the layout is not the exact
+// supported ETC1 chain (those keep the normal path).
+static inline int rio_atlas_plan(const unsigned char *header, uint32_t size, RioTextureLod *plan) {
+    return rio_lod_plan_edge(header, size, plan, RIO_ATLAS_EDGE);
+}
+
+// Free slot, or -1.
+static inline int rio_atlas_reserve(RioAtlasTable *t) {
+    int oldest = -1;
+    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
+        RioAtlasJob *j = &t->jobs[i];
+        if (j->state == RIO_ATLAS_FREE) return (int)i;
+        if (j->state == RIO_ATLAS_PARKED && !j->gl && (oldest < 0 || j->born_us < t->jobs[oldest].born_us)) oldest = (int)i;
+    }
+    if (oldest >= 0) { t->jobs[oldest] = (RioAtlasJob){0}; ++t->expired; }
+    return oldest;
+}
+static inline unsigned rio_atlas_ready_count(const RioAtlasTable *t) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) n += t->jobs[i].state == RIO_ATLAS_READY && t->jobs[i].data;
+    return n;
+}
+
+static inline uint64_t rio_atlas_hash(const void *data, uint32_t bytes) {
+    const unsigned char *p = data; uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+// Upload hook: does this level-0 upload carry a pending placeholder? Claims the
+// oldest matching unclaimed job for `bound` (a parked one is queued again).
+// Returns the slot or -1.
+static inline int rio_atlas_claim(RioAtlasTable *t, unsigned level, unsigned format, uint32_t bytes,
+    const void *data, unsigned bound, uint64_t now_us) {
+    if (level || format != RIO_ATLAS_FORMAT || !data || !bound || bytes < 8) return -1;
+    int best = -1; unsigned best_drop = 0; uint64_t hash = 0; int hashed = 0;
+    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
+        RioAtlasJob *j = &t->jobs[i];
+        if (j->state == RIO_ATLAS_FREE || j->gl || j->cancelled) continue;
+        for (unsigned drop = 0; drop < 2; ++drop) {
+            if (j->level_bytes[drop] != bytes) continue;
+            if (!hashed) { hash = rio_atlas_hash(data, bytes); hashed = 1; }
+            if (j->hash[drop] != hash) continue;
+            if (best < 0 || j->born_us < t->jobs[best].born_us) { best = (int)i; best_drop = drop; }
+        }
+    }
+    if (best >= 0) {
+        RioAtlasJob *j = &t->jobs[best];
+        j->gl = bound; j->drop = best_drop; j->claimed_us = now_us; ++t->claimed;
+        if (now_us - j->born_us > t->claim_wait_max_us) t->claim_wait_max_us = now_us - j->born_us;
+        if (j->state == RIO_ATLAS_PARKED) { j->state = RIO_ATLAS_QUEUED; ++t->late_claims; }
+    } else if (bytes == rio_atlas_level_bytes(RIO_ATLAS_EDGE, RIO_ATLAS_EDGE)) ++t->unmatched;
+    return best;
+}
+
+// glDeleteTextures hook: no swap may target a deleted (and reusable) name.
+static inline void rio_atlas_forget_names(RioAtlasTable *t, int count, const unsigned *names) {
+    for (int n = 0; n < count; ++n) {
+        if (!names[n]) continue;
+        for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
+            RioAtlasJob *j = &t->jobs[i];
+            if (j->state != RIO_ATLAS_FREE && j->gl == names[n] && !j->cancelled) { j->cancelled = 1; ++t->cancelled; }
+        }
+    }
+}
+
+// Frame step: the slot of a job ready to swap (claimed, loaded, alive), or -1.
+// Parks unclaimed jobs (dropping their data), retires cancelled, failed and
+// long-parked ones. `release` frees a job's data. The worker only touches
+// QUEUED/READING jobs, so READING is left alone here.
+static inline int rio_atlas_step(RioAtlasTable *t, uint64_t now_us, void (*release)(RioAtlasJob *)) {
+    int ready = -1;
+    for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
+        RioAtlasJob *j = &t->jobs[i];
+        if (j->state == RIO_ATLAS_FREE || j->state == RIO_ATLAS_READING) continue;
+        uint64_t age = now_us - j->born_us;
+        if (j->state == RIO_ATLAS_FAILED || j->cancelled) {
+            if (j->state == RIO_ATLAS_FAILED) ++t->failed;
+            release(j); *j = (RioAtlasJob){0}; continue;
+        }
+        if (j->gl) {
+            if (j->state == RIO_ATLAS_READY && (ready < 0 || j->claimed_us < t->jobs[ready].claimed_us)) ready = (int)i;
+            continue;
+        }
+        if (j->state == RIO_ATLAS_PARKED) {
+            if (age > RIO_ATLAS_PARK_US) { *j = (RioAtlasJob){0}; ++t->expired; }
+            continue;
+        }
+        if (age > RIO_ATLAS_UNCLAIMED_US) { release(j); j->state = RIO_ATLAS_PARKED; ++t->parked; }
+    }
+    return ready;
+}
+#endif

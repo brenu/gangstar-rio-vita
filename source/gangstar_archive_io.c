@@ -44,12 +44,23 @@ static int trace_main(void) {
     return 0;
 #endif
 }
+// The frame thread, in every build type: its reads take priority over workers'.
+static pthread_t frame_pthread;
+static atomic_int frame_pthread_set;
+static int is_frame_thread(void) {
+    return atomic_load_explicit(&frame_pthread_set, memory_order_acquire) &&
+        pthread_equal(frame_pthread, pthread_self());
+}
 void gangstar_archive_frame(unsigned frame) {
 #ifdef __vita__
     atomic_store_explicit(&trace_thread, sceKernelGetThreadId(), memory_order_relaxed);
 #else
     (void)trace_thread;
 #endif
+    if (!atomic_load_explicit(&frame_pthread_set, memory_order_relaxed)) {
+        frame_pthread = pthread_self();
+        atomic_store_explicit(&frame_pthread_set, 1, memory_order_release);
+    }
     trace_frame = frame;
     frame_stats = (GangstarArchiveFrame){0};
 }
@@ -117,7 +128,11 @@ enum { MAX_HANDLES = 256 };
 static int shared_roots[2]={-1,-1};
 static atomic_uint shared_root_count,shared_readers,shared_peak;
 static pthread_mutex_t root_lock=PTHREAD_MUTEX_INITIALIZER;
+#ifdef GANGSTAR_STORAGE_TRACE
+// Diagnostic only: the storage trace measures lock waits, so it keeps the old
+// serialization. Normal builds read without a lock (see physical_pread).
 static pthread_mutex_t physical_lock[2]={PTHREAD_MUTEX_INITIALIZER,PTHREAD_MUTEX_INITIALIZER};
+#endif
 static struct Handle {
     int fd, archive, closing, shared;
     unsigned references;
@@ -161,6 +176,11 @@ void gangstar_archive_init(void) {
     if (rio_archive_cache_init_blocks(&cache,memory,blocks)) {
         sceKernelFreeMemBlock(block); return;
     }
+    // Pedestrian animation packs (anim_ingame_female.bdae, anim_ingame_male.bdae:
+    // adjacent entries of the main OBB). Every pedestrian spawn re-reads ~16 KB
+    // animation blocks from them; district loads used to evict those blocks, so
+    // each spawn paid one or two 20-60 ms storage reads on the frame thread.
+    rio_archive_cache_protect(&cache, 0, UINT64_C(919706398), UINT64_C(964450762), RIO_CACHE_PROTECT_BLOCKS);
 #ifdef __vita__
     SceKernelFreeMemorySizeInfo after={.size=sizeof(after)};
     int after_info=sceKernelGetFreeMemorySize(&after);
@@ -184,19 +204,14 @@ void gangstar_archive_init(void) {
         cache.block_count, (unsigned)(RIO_CACHE_BLOCK_SIZE / 1024));
 }
 
-void gangstar_archive_track(int fd, const char *path, int flags) {
-    if (!enabled || fd < 0 || (flags & O_ACCMODE) != O_RDONLY || strncmp(path, "ux0:", 4)) return;
-    path += 4;
-    if (*path == '/') ++path;
-    int archive = -1;
-    if (!strcmp(path, "data/gangstarrio/main.12030.com.gameloft.android.ANMP.GloftG4HM.obb")) archive = 0;
-    if (!strcmp(path, "data/gangstarrio/patch.12136.com.gameloft.android.ANMP.GloftG4HM.obb")) archive = 1;
-    struct stat st;
-    if (archive < 0 || fstat(fd, &st) || (uint64_t)st.st_size != archive_sizes[archive]) return;
-    pthread_mutex_lock(&table_lock);
-    for(unsigned i=0;i<MAX_HANDLES;++i)if(handles[i].fd==fd) {
-        pthread_mutex_unlock(&table_lock);return;
-    }
+// Caller holds table_lock.
+static int tracked_locked(int fd) {
+    for (unsigned i = 0; i < MAX_HANDLES; ++i) if (handles[i].fd == fd) return 1;
+    return 0;
+}
+// Caller holds table_lock.
+static void track_locked(int fd, int archive) {
+    if (tracked_locked(fd)) return;
     for (unsigned i = 0; i < MAX_HANDLES; ++i) if (handles[i].fd == -1) {
         handles[i].archive = archive;
         handles[i].closing = 0;
@@ -208,7 +223,54 @@ void gangstar_archive_track(int fd, const char *path, int flags) {
         handles[i].fd = fd;
         break; // table full: retain normal I/O for that descriptor
     }
+}
+static atomic_uint track_fstats;   // size checks that reached the kernel
+void gangstar_archive_track(int fd, const char *path, int flags) {
+    if (!enabled || fd < 0 || (flags & O_ACCMODE) != O_RDONLY || strncmp(path, "ux0:", 4)) return;
+    path += 4;
+    if (*path == '/') ++path;
+    int archive = -1;
+    if (!strcmp(path, "data/gangstarrio/main.12030.com.gameloft.android.ANMP.GloftG4HM.obb")) archive = 0;
+    if (!strcmp(path, "data/gangstarrio/patch.12136.com.gameloft.android.ANMP.GloftG4HM.obb")) archive = 1;
+    if (archive < 0) return;
+    // A descriptor already in the table was verified when it was added. fstat is a
+    // kernel call that queues behind other threads' reads (37-91 ms on hardware).
+    pthread_mutex_lock(&table_lock);
+    int known = tracked_locked(fd);
     pthread_mutex_unlock(&table_lock);
+    if (known) return;
+    struct stat st;
+    atomic_fetch_add_explicit(&track_fstats, 1, memory_order_relaxed);
+    if (fstat(fd, &st) || (uint64_t)st.st_size != archive_sizes[archive]) return;
+    pthread_mutex_lock(&table_lock);
+    track_locked(fd, archive);
+    pthread_mutex_unlock(&table_lock);
+}
+
+// stat() of an archive path: the OBBs are read-only, so the first successful
+// stat is reused. Returns -2 for other paths (the caller does a normal stat).
+static pthread_mutex_t stat_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct stat archive_stat[2];
+static int archive_stat_valid[2];
+static atomic_uint stat_hits, stat_misses;
+int gangstar_archive_stat(const char *path, struct stat *out) {
+    if (!enabled || !path) return -2;
+    int archive = -1;
+    for (unsigned i = 0; i < 2; ++i) if (!strcmp(path, archive_paths[i])) archive = (int)i;
+    if (archive < 0) return -2;
+    pthread_mutex_lock(&stat_lock);
+    if (!archive_stat_valid[archive]) {
+        struct stat st;
+        if (stat(path, &st) || (uint64_t)st.st_size != archive_sizes[archive]) {
+            pthread_mutex_unlock(&stat_lock);
+            return -2;   // unexpected: let the caller report the real result
+        }
+        archive_stat[archive] = st; archive_stat_valid[archive] = 1;
+        atomic_fetch_add_explicit(&stat_misses, 1, memory_order_relaxed);
+    } else atomic_fetch_add_explicit(&stat_hits, 1, memory_order_relaxed);
+    *out = archive_stat[archive];
+    pthread_mutex_unlock(&stat_lock);
+    return 0;
 }
 
 static struct Handle *acquire(int fd) {
@@ -247,7 +309,10 @@ int gangstar_archive_open_shared(const char *path) {
     int error=errno;
     pthread_mutex_unlock(&root_lock);
     if(fd<0){errno=error;return -1;}
-    gangstar_archive_track(fd,path,O_RDONLY);
+    // The root's size was checked when it was opened; a dup needs no fstat.
+    pthread_mutex_lock(&table_lock);
+    track_locked(fd,archive);
+    pthread_mutex_unlock(&table_lock);
     struct Handle *h=acquire(fd);
     if(!h){close(fd);errno=EMFILE;return -1;}
     h->shared=1;h->known_offset=0;h->offset_valid=1;
@@ -257,24 +322,73 @@ int gangstar_archive_open_shared(const char *path) {
     return fd;
 }
 
+/* Archive reads need no lock: Vita pread is one sceIoPread with an explicit
+ * offset (no shared cursor; vitasdk libc pread calls sceIoPread directly, so the
+ * "pread may emulate seek/read/restore" concern behind the lock added in
+ * 9d08d3e does not apply), and the OBBs are never written. A lock here used
+ * to make the frame thread's 16 KB read wait behind a worker's 1.4 MB read
+ * (48 ms waits on hardware). Workers still read in pieces and step aside while
+ * the frame thread is reading, so a large worker request never sits ahead of
+ * it in the storage queue. */
+#ifndef RIO_WORKER_READ_PIECE
+#define RIO_WORKER_READ_PIECE (64 * 1024)
+#endif
+#ifndef RIO_WORKER_YIELD_LIMIT
+#define RIO_WORKER_YIELD_LIMIT 200   // x 100 us: never starve a worker for more than ~20 ms
+#endif
+static atomic_uint frame_reading[2];
+static atomic_uint worker_pieces, worker_yields;
+static void worker_yield(void) {
+#ifdef __vita__
+    sceKernelDelayThread(100);
+#else
+    usleep(100);
+#endif
+}
+static ssize_t physical_pread(int archive, int fd, void *buffer, size_t size, uint64_t offset, int frame) {
+    if (frame) {
+        atomic_fetch_add_explicit(&frame_reading[archive], 1, memory_order_relaxed);
+        ssize_t result = pread(fd, buffer, size, (off_t)offset);
+        int saved = errno;
+        atomic_fetch_sub_explicit(&frame_reading[archive], 1, memory_order_relaxed);
+        errno = saved;
+        return result;
+    }
+    size_t done = 0;
+    while (done < size) {
+        for (unsigned waits = 0; waits < RIO_WORKER_YIELD_LIMIT &&
+            atomic_load_explicit(&frame_reading[archive], memory_order_relaxed); ++waits) {
+            atomic_fetch_add_explicit(&worker_yields, 1, memory_order_relaxed);
+            worker_yield();
+        }
+        size_t piece = size - done < RIO_WORKER_READ_PIECE ? size - done : RIO_WORKER_READ_PIECE;
+        ssize_t result = pread(fd, (char *)buffer + done, piece, (off_t)(offset + done));
+        atomic_fetch_add_explicit(&worker_pieces, 1, memory_order_relaxed);
+        if (result < 0) {
+            if (done) break;          // report the bytes already read; the caller retries the rest
+            return -1;
+        }
+        done += (size_t)result;
+        if ((size_t)result < piece) break;   // end of file
+    }
+    return (ssize_t)done;
+}
 static ssize_t backing_read(void *context, void *buffer, size_t size, uint64_t offset) {
     struct BackingContext *io = context;
     if (offset > INT32_MAX) { errno = EOVERFLOW; return -1; }
     uint64_t started = (io->tracing || io->audio) ? trace_clock() : 0;
     ssize_t result;
-    // Retain existing serialization while measuring lock wait separately.
 #ifdef GANGSTAR_STORAGE_TRACE
     struct RioStorageSample storage=rio_storage_begin();
-#endif
     pthread_mutex_lock(&physical_lock[io->archive]);
-#ifdef GANGSTAR_STORAGE_TRACE
     rio_storage_locked(&storage);
-#endif
     result = pread(io->fd, buffer, size, (off_t)offset);
     int saved_errno = errno;
     pthread_mutex_unlock(&physical_lock[io->archive]);
-#ifdef GANGSTAR_STORAGE_TRACE
     rio_storage_end(storage,(unsigned)io->archive,offset,size,(int)result);
+#else
+    result = physical_pread(io->archive, io->fd, buffer, size, offset, is_frame_thread());
+    int saved_errno = errno;
 #endif
     if (io->tracing || io->audio) {
         uint64_t elapsed=trace_clock()-started;
@@ -478,6 +592,56 @@ FILE *gangstar_archive_stream(FILE *original, const char *path, const char *mode
     pthread_mutex_unlock(&table_lock);
     return stream;
 }
+/* Reuse of closed OBB streams. newlib's fclose holds the global stdio lock
+ * for the whole close and frees the stream's buffer; on hardware a guest
+ * fclose averaged 0.6 ms with waits up to 166 ms (29 Nov 2026), ~8 of them per
+ * pedestrian spawn. A closed shared OBB stream is instead kept, with its
+ * descriptor and buffer, and handed to the next open of the same archive after
+ * a rewind (position 0, EOF/error and buffered data cleared). */
+#ifndef RIO_STREAM_POOL
+#define RIO_STREAM_POOL 16
+#endif
+static struct { FILE *stream; int archive; } stream_pool[RIO_STREAM_POOL];
+static unsigned stream_pool_count;
+static pthread_mutex_t stream_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint pool_reused, pool_kept, pool_full;
+FILE *gangstar_archive_pool_take(const char *path) {
+    if (!enabled || !path) return NULL;
+    int archive = -1;
+    for (unsigned i = 0; i < 2; ++i) if (!strcmp(path, archive_paths[i])) archive = (int)i;
+    if (archive < 0) return NULL;
+    FILE *stream = NULL;
+    pthread_mutex_lock(&stream_pool_lock);
+    for (unsigned i = stream_pool_count; i-- > 0;)
+        if (stream_pool[i].archive == archive) {
+            stream = stream_pool[i].stream;
+            stream_pool[i] = stream_pool[--stream_pool_count];
+            break;
+        }
+    pthread_mutex_unlock(&stream_pool_lock);
+    if (!stream) return NULL;
+    rewind(stream);
+    atomic_fetch_add_explicit(&pool_reused, 1, memory_order_relaxed);
+    return stream;
+}
+int gangstar_archive_pool_put(FILE *stream) {
+    if (!enabled || !stream) return 0;
+    int archive = -1;
+    pthread_mutex_lock(&table_lock);
+    for (unsigned i = 0; i < MAX_HANDLES; ++i)
+        if (handles[i].fd >= 0 && handles[i].stream == stream && handles[i].shared && !handles[i].closing) {
+            archive = handles[i].archive; break;
+        }
+    pthread_mutex_unlock(&table_lock);
+    if (archive < 0) return 0;
+    pthread_mutex_lock(&stream_pool_lock);
+    int kept = stream_pool_count < RIO_STREAM_POOL;
+    if (kept) stream_pool[stream_pool_count++] = (__typeof__(stream_pool[0])){stream, archive};
+    pthread_mutex_unlock(&stream_pool_lock);
+    atomic_fetch_add_explicit(kept ? &pool_kept : &pool_full, 1, memory_order_relaxed);
+    return kept;
+}
+
 FILE *gangstar_archive_fdopen(int fd, const char *mode) {
     if(gangstar_archive_expose(fd)<0)return NULL;
     return gangstar_archive_stream(fdopen(fd, mode), NULL, mode);
@@ -494,10 +658,46 @@ int gangstar_archive_fileno(FILE *stream) {
     return fileno(stream);
 }
 
+static struct { uint64_t worst[5], total[5]; unsigned calls, slow; } open_timing;
+static pthread_mutex_t open_timing_lock = PTHREAD_MUTEX_INITIALIZER;
+void gangstar_archive_note_open(const uint64_t stage_us[5]) {
+    uint64_t sum = 0;
+    for (unsigned i = 0; i < 5; ++i) sum += stage_us[i];
+    pthread_mutex_lock(&open_timing_lock);
+    ++open_timing.calls;
+    if (sum >= 5000) ++open_timing.slow;
+    for (unsigned i = 0; i < 5; ++i) {
+        open_timing.total[i] += stage_us[i];
+        if (stage_us[i] > open_timing.worst[i]) open_timing.worst[i] = stage_us[i];
+    }
+    pthread_mutex_unlock(&open_timing_lock);
+}
+void gangstar_archive_open_report(void) {
+    pthread_mutex_lock(&open_timing_lock);
+    __typeof__(open_timing) t = open_timing;
+    memset(&open_timing, 0, sizeof(open_timing));
+    pthread_mutex_unlock(&open_timing_lock);
+    if (!t.calls) return;
+    l_info("RIO_OBB_OPEN calls=%u slow=%u shared_us=%llu/%llu fdopen_us=%llu/%llu stream_us=%llu/%llu "
+        "buffer_us=%llu/%llu other_us=%llu/%llu (total/worst)", t.calls, t.slow,
+        (unsigned long long)t.total[0], (unsigned long long)t.worst[0],
+        (unsigned long long)t.total[1], (unsigned long long)t.worst[1],
+        (unsigned long long)t.total[2], (unsigned long long)t.worst[2],
+        (unsigned long long)t.total[3], (unsigned long long)t.worst[3],
+        (unsigned long long)t.total[4], (unsigned long long)t.worst[4]);
+}
+
 void gangstar_archive_report(void) {
     if (!enabled) return;
     l_info("RIO_ARCHIVE_SHARED physical_roots=%u readers=%u peak_readers=%u",
         atomic_load(&shared_root_count),atomic_load(&shared_readers),atomic_load(&shared_peak));
+    l_info("RIO_ARCHIVE_LOOKUP stat_cached=%u stat_physical=%u track_fstat=%u",
+        atomic_exchange(&stat_hits,0),atomic_exchange(&stat_misses,0),atomic_exchange(&track_fstats,0));
+    l_info("RIO_STREAM_POOL reused=%u kept=%u full=%u",
+        atomic_exchange(&pool_reused,0),atomic_exchange(&pool_kept,0),atomic_exchange(&pool_full,0));
+    l_info("RIO_ARCHIVE_PRIORITY worker_pieces=%u worker_yields=%u",
+        atomic_exchange(&worker_pieces,0),atomic_exchange(&worker_yields,0));
+    gangstar_archive_open_report();
 #ifdef __vita__
     SceKernelFreeMemorySizeInfo headroom={.size=sizeof(headroom)};
     int memory_result=sceKernelGetFreeMemorySize(&headroom);
@@ -520,6 +720,8 @@ void gangstar_archive_report(void) {
         (unsigned long long)s.hit_bytes, (unsigned long long)s.miss_bytes,
         (unsigned long long)s.disk_bytes, (unsigned long long)s.fills,
         (unsigned long long)s.direct_bytes);
+    l_info("RIO_CACHE_PROTECT blocks=%u limit=%u hit_bytes=%llu miss_bytes=%llu", s.protected_blocks,
+        cache.protect_limit, (unsigned long long)s.protected_hit_bytes, (unsigned long long)s.protected_miss_bytes);
     for (unsigned i = 0; i < trace_count; ++i) {
         struct ReadTrace *t = &traces[i];
         (void)t;

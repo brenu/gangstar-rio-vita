@@ -4,6 +4,17 @@
 #include <errno.h>
 #include <limits.h>
 
+static int protected_offset(const RioArchiveCache *cache, int archive, uint64_t offset) {
+    return cache->protect_limit && archive == cache->protect_archive &&
+        offset + RIO_CACHE_BLOCK_SIZE > cache->protect_begin && offset < cache->protect_end;
+}
+void rio_archive_cache_protect(RioArchiveCache *cache, int archive, uint64_t begin, uint64_t end, unsigned limit) {
+    pthread_mutex_lock(&cache->lock);
+    if (limit >= cache->block_count) limit = cache->block_count / 2;   // never the whole cache
+    cache->protect_archive = archive; cache->protect_begin = begin; cache->protect_end = end;
+    cache->protect_limit = end > begin ? limit : 0;
+    pthread_mutex_unlock(&cache->lock);
+}
 int rio_archive_cache_init(RioArchiveCache *cache, void *memory) {
     return rio_archive_cache_init_blocks(cache,memory,RIO_CACHE_BLOCKS);
 }
@@ -63,7 +74,7 @@ ssize_t rio_archive_cache_read(RioArchiveCache *cache, int archive, uint64_t fil
         // matching requests wait for that fill, independent requests proceed.
         pthread_mutex_lock(&cache->lock);
 retry: ;
-        unsigned victim = cache->block_count;
+        unsigned victim = cache->block_count, unprotected = cache->block_count, held = 0;
         int found = 0;
         for (unsigned i = 0; i < cache->block_count; ++i) {
             RioArchiveBlock *b = &cache->blocks[i];
@@ -77,10 +88,16 @@ retry: ;
             if (b->valid && b->archive == archive && b->offset == block_offset) {
                 victim = i; found = 1; break;
             }
+            held += b->valid && b->protect;
             if (victim == cache->block_count || !b->valid ||
                 (cache->blocks[victim].valid && b->age < cache->blocks[victim].age))
                 victim = i;
+            if (!(b->valid && b->protect) && (unprotected == cache->block_count || !b->valid ||
+                (cache->blocks[unprotected].valid && b->age < cache->blocks[unprotected].age)))
+                unprotected = i;
         }
+        // Keep protected blocks while within the limit and anything else can go.
+        if (!found && held <= cache->protect_limit && unprotected != cache->block_count) victim = unprotected;
         if (victim == cache->block_count) {
             pthread_cond_wait(&cache->changed, &cache->lock);
             goto retry;
@@ -105,6 +122,7 @@ retry: ;
             victim=span;block=&cache->blocks[victim];
             for(unsigned j=1;j<batch;++j) {
                 if(cache->blocks[victim+j].loading) {batch=j;break;}
+                if(cache->blocks[victim+j].valid && cache->blocks[victim+j].protect) {batch=j;break;}
                 int present=0;
                 for(unsigned k=0;k<cache->block_count;++k) {
                     RioArchiveBlock *b=&cache->blocks[k];
@@ -141,14 +159,19 @@ retry: ;
             for(unsigned j=0;j<batch;++j) {
                 size_t length=loaded-(size_t)j*RIO_CACHE_BLOCK_SIZE;
                 if(length>RIO_CACHE_BLOCK_SIZE)length=RIO_CACHE_BLOCK_SIZE;
+                uint64_t block_start=block_offset+(uint64_t)j*RIO_CACHE_BLOCK_SIZE;
                 cache->blocks[victim+j]=(RioArchiveBlock){.archive=archive,
-                    .offset=block_offset+(uint64_t)j*RIO_CACHE_BLOCK_SIZE,
-                    .length=length,.valid=1,.age=++cache->age};
+                    .offset=block_start,.length=length,.valid=1,.age=++cache->age,
+                    .protect=protected_offset(cache,archive,block_start)};
             }
             cache->stats.fills+=batch;
             cache->stats.miss_bytes += take;
+            if (protected_offset(cache, archive, block_offset)) cache->stats.protected_miss_bytes += take;
             pthread_cond_broadcast(&cache->changed);
-        } else cache->stats.hit_bytes += take;
+        } else {
+            cache->stats.hit_bytes += take;
+            if (block->protect) cache->stats.protected_hit_bytes += take;
+        }
         memcpy((unsigned char *)destination + done,
             cache->memory + victim * RIO_CACHE_BLOCK_SIZE + within, take);
         block->age = ++cache->age;
@@ -162,6 +185,8 @@ RioArchiveStats rio_archive_cache_stats(RioArchiveCache *cache) {
     pthread_mutex_lock(&cache->lock);
     RioArchiveStats stats = cache->stats;
     cache->stats = (RioArchiveStats){0};
+    for (unsigned i = 0; i < cache->block_count; ++i)
+        stats.protected_blocks += cache->blocks[i].valid && cache->blocks[i].protect;
     pthread_mutex_unlock(&cache->lock);
     return stats;
 }

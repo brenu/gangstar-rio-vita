@@ -16,11 +16,24 @@ static void step(Machine *m) {
         uint32_t address = m->r[13] - 4 * count;
         for (unsigned i = 0; i < 16; ++i) if (word & (1u << i)) { m->memory[address / 4] = m->r[i]; address += 4; }
         m->r[13] -= 4 * count;
-    } else if(word==0xed2d8b02 || word==0xed2d8b04 || word==0xed2d8b06) {
-        unsigned words=word&255;m->r[13]-=words*4;
+    } else if((word & 0xffbf0f00) == 0xed2d0b00) {   // vpush {dN-dM}
+        unsigned words=word&255, first=((word>>22)&1)<<4 | ((word>>12)&15);m->r[13]-=words*4;
         for(unsigned i=0;i<words/2;++i) {
-            m->memory[m->r[13]/4+i*2]=(uint32_t)m->d[8+i];
-            m->memory[m->r[13]/4+i*2+1]=(uint32_t)(m->d[8+i]>>32);
+            m->memory[m->r[13]/4+i*2]=(uint32_t)m->d[first+i];
+            m->memory[m->r[13]/4+i*2+1]=(uint32_t)(m->d[first+i]>>32);
+        }
+    } else if((word & 0xfff000f0) == 0xe1d000b0) {   // ldrh rd, [rn, #imm]
+        unsigned address = m->r[(word >> 16) & 15] + (((word >> 4) & 0xf0) | (word & 15));
+        m->r[rd] = (m->memory[address / 4] >> ((address & 3) * 8)) & 0xffff;
+    } else if((word & 0xff300e00) == 0xed100a00) {   // vldr s/d, [rn, #+-imm]
+        uint32_t base = m->r[(word >> 16) & 15], offset = (word & 255) * 4;
+        uint32_t address = (word & (1u << 23)) ? base + offset : base - offset;
+        unsigned vd = (word >> 12) & 15, dbit = (word >> 22) & 1;
+        if (word & 0x100) m->d[dbit << 4 | vd] = m->memory[address / 4] | (uint64_t)m->memory[address / 4 + 1] << 32;
+        else {
+            unsigned sreg = vd << 1 | dbit; uint64_t *dd = &m->d[sreg >> 1];
+            if (sreg & 1) *dd = (*dd & 0xffffffffu) | (uint64_t)m->memory[address / 4] << 32;
+            else *dd = (*dd & ~(uint64_t)0xffffffffu) | m->memory[address / 4];
         }
     } else if ((word == 0xe2516000 || word == 0xe2514000 || word == 0xe2513000)) { m->r[rd] = m->r[1]; m->zero = m->r[rd] == 0; }
     else if(word==0xe3073b54)m->r[3]=0x7b54;
@@ -114,7 +127,11 @@ int main(void) {
         {0xe92d4070,0xe59030f0},{0xe92d4010,0xe5903110},
         {0xe92d47f0,0xe1a04000},{0xe92d4010,0xe5903024},
         {0xe92d4070,0xe1a04000},{0xe92d4070,0xe1a04000},
-        {0xe92d4ff0,0xe24dd06c},{0xe92d4ff0,0xe5902008},{0xe92d41f0,0xe1a05001}
+        {0xe92d4ff0,0xe24dd06c},{0xe92d4ff0,0xe5902008},{0xe92d41f0,0xe1a05001},
+        // Height/collision census (28 Nov 2026): vpush d8-d13/d8-d11/d8-d15, ldrh, vldr.
+        {0xe92d4ff0,0xed2d8b0c},{0xe92d0070,0xe1d040b2},{0xe92d4ff0,0xe5d03000},
+        {0xe92d4ff0,0xed2d8b08},{0xe92d4ff0,0xed2d8b10},{0xe92d4070,0xedd15a00},
+        {0xedd27a00,0xedd25a03}
     };
     static Machine original, relocated;
     for (unsigned scenario = 0; scenario < 2; ++scenario)
@@ -129,6 +146,15 @@ int main(void) {
             original.r[1] = 0x7000; original.memory[0x7000 / 4] = 0x87654321; original.memory[0x7008 / 4] = 0xabcdef34;
         }
         if(prologues[p][0]==0xe5d23128) {original.r[2]=0x7000;original.memory[(0x7000+0x128)/4]=0x01020304;}
+        if (((prologues[p][0] | prologues[p][1]) & 0xff300e00) == 0xed100a00 || (prologues[p][1] & 0xff300e00) == 0xed100a00) {
+            for (unsigned i = 0; i < 2; ++i) {   // vldr bases: r1, r2 point at distinct data
+                original.r[1 + i] = 0x7000 + 0x100 * i;
+                for (unsigned k = 0; k < 8; ++k) original.memory[(0x7000 + 0x100 * i) / 4 + k] = 0x3f800000 + 0x1000 * (k + 8 * i);
+            }
+            original.memory[0x6000 / 4] = 0x00050007;
+        }
+        original.d[9] = UINT64_C(0x0123456789abcdef); original.d[15] = UINT64_C(0x1111222233334444);
+        original.memory[0x6000 / 4] |= 0x00090000;   // ldrh [r0, #2] source
         original.memory[0x6038 / 4] = 0x78563412; original.memory[0x602c / 4] = 0xdeadb007;
         uint32_t literals[2] = {0xabcd0001, 0xabcd0002}, code[6];
         memcpy(&original.memory[0x1000 / 4], prologues[p], 8);
@@ -152,5 +178,9 @@ int main(void) {
     // Keep STRD support narrow: reject nearby unverified addressing forms.
     bad[0]=0xe1c022f8;assert(!rio_startup_trampoline(code,0x1000,bad,literal));
     bad[0]=0xe1cf22f0;assert(!rio_startup_trampoline(code,0x1000,bad,literal));
+    // PC-relative forms of the new loads stay rejected.
+    bad[0]=0xeddf7a00;assert(!rio_startup_trampoline(code,0x1000,bad,literal));   // vldr s15, [pc]
+    bad[0]=0xe1df40b2;assert(!rio_startup_trampoline(code,0x1000,bad,literal));   // ldrh r4, [pc, #2]
+    bad[0]=0xe1d0f0b2;assert(!rio_startup_trampoline(code,0x1000,bad,literal));   // ldrh pc, [r0, #2]
     puts("Startup trampolines: all verified prologues preserve registers/flags/stack/literals and return PC; unsupported instructions rejected");
 }
