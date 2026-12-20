@@ -27,6 +27,7 @@
 #include "gangstar_texture_lod.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #define RIO_ATLAS_EDGE 256u
 #define RIO_ATLAS_SLOTS 128u            // jobs are small; district bursts open dozens at once
@@ -37,6 +38,7 @@
 #define RIO_ATLAS_FORMAT 0x8d64u        // GL_ETC1_RGB8_OES
 #define RIO_ATLAS_UNCLAIMED_US 4000000u // unclaimed: drop the full data, keep the record
 #define RIO_ATLAS_PARK_US 120000000u    // a parked record stays claimable this long
+#define RIO_ATLAS_TINY_EDGE 64u         // resident placeholders: no storage read on open
 
 // PARKED: placeholder not uploaded yet (the engine may upload lazily). No data
 // is held; a later claim queues the full read again.
@@ -55,6 +57,8 @@ typedef struct {
     uint64_t hash[2];                   // whole placeholder level 0 and level 1
     uint32_t level_bytes[2];
     unsigned drop;                      // top levels the engine skipped (from the claim)
+    int lightmap;                       // full lightmap: the worker copies it from the source cache when there
+    int swizzled;                       // data levels already in GPU (swizzled) order
     unsigned char *data;                // full entry once READY (owned)
 } RioAtlasJob;
 
@@ -64,6 +68,8 @@ typedef struct {
     uint64_t claim_wait_max_us;
 } RioAtlasTable;
 
+// ETC1 4x4 blocks along one edge (vitaGL's ALIGNBLOCK(n, 4)).
+static inline uint32_t rio_atlas_blocks(uint32_t pixels) { return (pixels + 3) / 4; }
 // Level geometry of a validated chain (header from rio_lod_plan_edge's rules).
 static inline uint32_t rio_atlas_level_bytes(uint32_t width, uint32_t height) {
     return ((width + 3) / 4) * ((height + 3) / 4) * 8;
@@ -97,6 +103,22 @@ static inline unsigned rio_atlas_ready_count(const RioAtlasTable *t) {
     unsigned n = 0;
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) n += t->jobs[i].state == RIO_ATLAS_READY && t->jobs[i].data;
     return n;
+}
+
+// Resident placeholders are tiny, and tiny mips of different textures can be
+// identical: a per-open tag in the pixel-index half of the last ETC1 block of
+// level 0 and level 1 keeps every claim unique. The swap replaces those levels.
+static inline void rio_atlas_tag(unsigned char *placeholder, uint32_t length, uint32_t tag) {
+    if (length < 128) return;
+    uint32_t width = rio_lod_u32(placeholder + 16), height = rio_lod_u32(placeholder + 12), at = 128;
+    for (unsigned level = 0; level < 2; ++level) {
+        uint32_t bytes = rio_atlas_level_bytes(width, height);
+        if (bytes < 8 || at + bytes > length) return;
+        memcpy(placeholder + at + bytes - 4, &tag, 4);
+        at += bytes;
+        if (width > 1) width >>= 1;
+        if (height > 1) height >>= 1;
+    }
 }
 
 static inline uint64_t rio_atlas_hash(const void *data, uint32_t bytes) {

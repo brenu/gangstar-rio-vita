@@ -254,6 +254,31 @@ int gangstar_texture_lod_cached(uint32_t offset,uint32_t size) {
  (void)offset;(void)size;return 0;
 #endif
 }
+// Streaming worker: a plain copy of a cached original (lightmap) source, taken
+// in chunks so the frame thread never waits on source_lock for a whole 2.8 MB
+// copy. NULL when it is not cached (or left the cache midway).
+void *gangstar_texture_original_clone(uint32_t offset,uint32_t size,size_t *length) {
+#ifdef GANGSTAR_SMALL_LIGHTMAPS
+ RioSourceKey key={0,1,offset,size};
+ pthread_mutex_lock(&source_lock);
+ RioSourceEntry *e=rio_source_find(&source_cache,key);size_t total=e?e->size:0;
+ pthread_mutex_unlock(&source_lock);
+ if(!total || !length)return NULL;
+ unsigned char *copy=malloc(total);if(!copy)return NULL;
+ for(size_t done=0;done<total;) {
+  size_t take=total-done>256u*1024u?256u*1024u:total-done;
+  pthread_mutex_lock(&source_lock);
+  e=rio_source_find(&source_cache,key);
+  if(!e || e->size!=total){pthread_mutex_unlock(&source_lock);free(copy);return NULL;}
+  memcpy(copy+done,(const unsigned char *)e->data+done,take);
+  pthread_mutex_unlock(&source_lock);
+  done+=take;
+ }
+ *length=total;return copy;
+#else
+ (void)offset;(void)size;(void)length;return NULL;
+#endif
+}
 int gangstar_texture_source_cached(uint32_t offset,uint32_t size) {
 #ifdef GANGSTAR_SMALL_LIGHTMAPS
  RioSourceKey key={0,1,offset,size};

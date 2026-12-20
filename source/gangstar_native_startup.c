@@ -35,6 +35,11 @@ void gangstar_texture_hot_share(void (*original_dispose)(void *));
 void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
     unsigned placeholder_edge, uint32_t *length);
 int gangstar_texture_lod_cached(uint32_t offset, uint32_t size);
+void *gangstar_atlas_stream_open_lightmap(uint32_t offset, uint32_t size, uint32_t *length);
+int gangstar_atlas_stream_tiny_init(const uint32_t *offsets, const uint32_t *sizes, unsigned count);
+void gangstar_atlas_stream_tiny_start(void);
+void gangstar_atlas_stream_set_source(void *(*clone)(uint32_t, uint32_t, size_t *));
+void *gangstar_texture_original_clone(uint32_t offset, uint32_t size, size_t *length);
 #define RIO_ATLAS_EDGE_FULL 256u   // large atlases: 256x256 placeholder, full chain swapped in
 // Large ETC chains the engine creates synchronously; lightmaps stream natively.
 // Car and character textures are excluded: they reload often and sit close to
@@ -228,6 +233,7 @@ static void task_read_trace(unsigned probe,const char *name,uint64_t elapsed) {
 // A permanent trampoline keeps the original callable even on other threads;
 // never temporarily restore the function's entry instructions around a call.
 static void stream_residency_snapshot(uintptr_t manager);
+static void resource_load_trace(const char *name, uint64_t elapsed);
 #define PROBE(N) \
 static __attribute__((noinline)) uintptr_t probe_##N(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) { \
     uint64_t audio_began = (N>=9 && N<=12 && rio_audio_scope_active()) ? rio_diagnostic_clock() : 0; \
@@ -238,6 +244,7 @@ static __attribute__((noinline)) uintptr_t probe_##N(uintptr_t a, uintptr_t b, u
     uint64_t elapsed = gangstar_wait_end(RIO_WAIT_NATIVE, began, (uintptr_t)__builtin_return_address(0), \
         a, 0, (int)result, probes[N].label); \
     task_read_trace(N,(const char *)c,elapsed); \
+    if (N==24) resource_load_trace((const char *)b,elapsed); \
     if (audio_began) rio_audio_phase(RIO_AUDIO_FILE+N-9,rio_diagnostic_clock()-audio_began); \
     if (began) { probes[N].us += elapsed; ++probes[N].calls; } \
     return result; \
@@ -546,6 +553,20 @@ static uintptr_t (*make_memory_file)(uintptr_t, const void *, uint32_t, const ch
 // per-name open count, so repeated multi-hundred-KiB reads can be identified.
 #define RIO_BIG_OPEN_MIN (256u * 1024u)
 static unsigned reuse_frame; // frame number, defined with the reuse history below
+// Diagnostic: collada resource files (models, animations) the frame thread
+// loads synchronously. Slow frames at the end of a favela drive spent 40-90 ms
+// in CResFile::CResFile under Script::update with no file name in the log.
+static void resource_load_trace(const char *name, uint64_t elapsed) {
+#ifndef GANGSTAR_RELEASE_BUILD
+    static unsigned logged;
+    if (elapsed < 3000 || logged >= 400 || reuse_frame < 300 || !gangstar_wait_is_main()) return;
+    ++logged;
+    l_info("RIO_RES_LOAD frame=%u elapsed_us=%llu name=%.120s", reuse_frame, (unsigned long long)elapsed,
+        name && strnlen(name, 256) < 256 ? name : "?");
+#else
+    (void)name; (void)elapsed;
+#endif
+}
 static struct { char name[96]; unsigned size, opens; } big_opens[128];
 static unsigned big_open_count, big_open_logged;
 static void big_open_trace(uintptr_t file, const RioPakEntry *entry) {
@@ -627,6 +648,18 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                                 free(placeholder);
                             }
                         }
+                        // Lightmaps: a resident placeholder now, the original entry from the
+                        // worker (a 2.8 MB copy or read used to happen here, ~13 ms each).
+                        if (main && make_memory_file && archive == 0 && rio_lod_original_source(name)) {
+                            uint32_t placeholder_length = 0;
+                            void *placeholder = gangstar_atlas_stream_open_lightmap(entry->offset, entry->size,
+                                &placeholder_length);
+                            if (placeholder) {
+                                uintptr_t result = make_memory_file(a, placeholder, placeholder_length, name, 1);
+                                if (*(uintptr_t *)a) { OPEN_PATH(6); return result; }
+                                free(placeholder);
+                            }
+                        }
 #endif
                         if (make_memory_file && archive == 0 && rio_lod_cache_source(name)) {
                             uint32_t length = 0;
@@ -671,6 +704,16 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                             void *placeholder = streamed ?
                                 gangstar_atlas_stream_open(archive, entry->offset, entry->size, 0, RIO_ATLAS_EDGE_FULL,
                                     &placeholder_length) : NULL;
+                            // Not a supported ETC1 chain (the patch's exterior_favela_alpha.tga):
+                            // the reload cache is its only fast path, so it must be filled here.
+                            if (streamed && !placeholder) {
+                                hot = gangstar_texture_hot_get(archive, entry->offset, entry->size);
+                                if (hot) {
+                                    uintptr_t result = make_memory_file(a, hot, entry->size, name, 1);
+                                    if (*(uintptr_t *)a) { OPEN_PATH(4); return result; }
+                                    gangstar_texture_hot_unuse(hot);
+                                }
+                            }
                             if (placeholder) {
 #ifndef GANGSTAR_RELEASE_BUILD
                                 { void gangstar_atlas_stream_trace_open(const char *, const unsigned char *, uint32_t);
@@ -696,9 +739,9 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 /* Diagnostic: time spent in the OBB entry-open hook per path (frame thread).
  * The engine profiler counts it as CColladaFactory::createImage's own time. */
 enum { OPEN_NATIVE, OPEN_LOD_PLACEHOLDER, OPEN_LOD_SYNC, OPEN_LIGHTMAP_SYNC, OPEN_HOT_HIT, OPEN_ATLAS_PLACEHOLDER,
-    OPEN_PATHS };
+    OPEN_LIGHTMAP_PLACEHOLDER, OPEN_PATHS };
 static const char *const open_path_names[OPEN_PATHS] = {"native", "lod_placeholder", "lod_sync", "lightmap_sync",
-    "hot_hit", "atlas_placeholder"};
+    "hot_hit", "atlas_placeholder", "lightmap_placeholder"};
 static struct { unsigned calls; uint64_t us, worst; } open_paths[OPEN_PATHS];
 static struct { uint64_t us; unsigned path; char name[48]; } open_slowest[8];
 static uintptr_t probe_20_timed(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
@@ -1163,7 +1206,29 @@ static void preload_world_sources(uintptr_t manager) {
     // Pedestrian animation blocks first read while driving (district entries)
     // cost 60-160 ms card reads on the frame thread; load them here instead.
     static int anim_warmed;
-    if(!anim_warmed){anim_warmed=1;gangstar_archive_warm_protected(rio_anim_warm_kib,RIO_ANIM_WARM_COUNT);}
+    if(!anim_warmed){anim_warmed=1;gangstar_archive_warm_protected(rio_anim_warm_kib,RIO_ANIM_WARM_COUNT);
+        // Vehicle models scripts spawn on the frame thread (CResFile under Script::update):
+        // their reads cost 48-56 ms of 128-134 ms frames on a favela drive (20 Dec 2026).
+        // Main-OBB {offset, size} of tank_sibmas.bdae, heli_apache.bdae and their door
+        // animations; locations only.
+        static const uint32_t models[][2]={{919660186u,1381u},{919661567u,1381u},{964470423u,1477u},
+            {964471900u,1477u},{1743820586u,445978u},{2083426518u,303267u}};
+        gangstar_archive_warm_entries(models,sizeof(models)/sizeof(*models));}
+#ifdef GANGSTAR_ATLAS_STREAMING
+    // Resident placeholders for the district textures, read in the background.
+    {
+        static uint32_t offsets[sizeof(rio_district_assets)/sizeof(*rio_district_assets)];
+        static uint32_t sizes[sizeof(rio_district_assets)/sizeof(*rio_district_assets)];
+        unsigned count=0;
+        for(unsigned i=0;i<sizeof(rio_district_assets)/sizeof(*rio_district_assets);++i) {
+            const char *asset=rio_district_assets[i].name;
+            if(rio_lod_car_name(asset) || !rio_lod_cache_source(asset))continue;
+            offsets[count]=rio_district_assets[i].offset;sizes[count]=rio_district_assets[i].size;++count;
+        }
+        gangstar_atlas_stream_set_source(gangstar_texture_original_clone);
+        if(gangstar_atlas_stream_tiny_init(offsets,sizes,count))gangstar_atlas_stream_tiny_start();
+    }
+#endif
     world_source_preload_done=ready==requested;
     l_info("RIO_SOURCE_PREWARM requested=%u ready=%u missing=%u original=%u expected_bytes=%u elapsed_us=%llu",
         requested,ready,missing,original,expected_bytes,

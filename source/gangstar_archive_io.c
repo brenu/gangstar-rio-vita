@@ -754,6 +754,18 @@ void gangstar_archive_warm_protected(const uint32_t *kib, unsigned count) {
         count, blocks, reads, failed, (unsigned long long)context.disk_bytes,
         (unsigned long long)(trace_clock() - began));
 }
+void gangstar_archive_warm_entries(const uint32_t (*entries)[2], unsigned count) {
+    if (!cache.block_count) return;
+    for (unsigned e = 0; e < count; ++e) {
+        uint64_t begin = entries[e][0], end = begin + entries[e][1];
+        if (!rio_archive_cache_protect_extra(&cache, begin, end)) { l_warn("RIO_MODEL_WARM no protect slot"); return; }
+        uint32_t kib[64]; unsigned n = 0;
+        for (uint64_t block = begin / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE; block < end && n < 64;
+             block += RIO_CACHE_BLOCK_SIZE)
+            kib[n++] = (uint32_t)(block / 1024u);
+        gangstar_archive_warm_protected(kib, n);
+    }
+}
 void gangstar_archive_open_report(void) {
     pthread_mutex_lock(&open_timing_lock);
     __typeof__(open_timing) t = open_timing;

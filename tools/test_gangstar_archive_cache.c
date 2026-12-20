@@ -156,6 +156,27 @@ int main(void) {
         check(&p, UINT64_C(1700000000) + 600, 512); assert(p.calls == before);
         rio_archive_cache_protect(&cache, 0, 0, 0, 0);
     }
+    // Extra protected entry (a vehicle model): survives a flood, never reported as a fill.
+    {
+        const uint64_t base = UINT64_C(919706398), end = UINT64_C(964450762);
+        const uint64_t model = UINT64_C(2083426518), model_end = model + 303267u;
+        rio_archive_cache_protect(&cache, 0, base, end, 4);
+        assert(rio_archive_cache_protect_extra(&cache, model, model_end));
+        assert(!rio_archive_cache_protect_extra(&cache, model_end, model));   // empty range refused
+        uint64_t fills[8]; (void)rio_archive_cache_protect_new_fills(&cache, fills, 8);
+        struct Source p = {.archive = 0};
+        check(&p, model + 10, 1000); check(&p, model + 2 * RIO_CACHE_BLOCK_SIZE, 1000);
+        for (unsigned i = 0; i < 3 * cache.block_count; ++i)
+            check(&p, UINT64_C(1800000000) + (uint64_t)i * RIO_CACHE_BLOCK_SIZE, 512);
+        unsigned before = p.calls;
+        check(&p, model + 10, 1000); check(&p, model + 2 * RIO_CACHE_BLOCK_SIZE, 1000);
+        assert(p.calls == before);
+        assert(rio_archive_cache_protect_new_fills(&cache, fills, 8) == 0);
+        for (unsigned i = 1; i < RIO_CACHE_PROTECT_EXTRA; ++i)
+            assert(rio_archive_cache_protect_extra(&cache, model, model_end));
+        assert(!rio_archive_cache_protect_extra(&cache, model, model_end));   // list full
+        rio_archive_cache_protect(&cache, 0, 0, 0, 0);
+    }
     pthread_cond_destroy(&cache.changed);
     pthread_mutex_destroy(&cache.lock); free(memory);
     puts("Archive cache: byte accuracy, boundaries, shared handles, archive isolation, EOF, short reads, EINTR, failed fills, LRU, protected range within its limit, protected fill reporting and concurrency passed");

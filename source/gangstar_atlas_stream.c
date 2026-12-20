@@ -2,7 +2,10 @@
 #include "gangstar_atlas_stream.h"
 #include "gangstar_archive_cache.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,6 +14,11 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t work = PTHREAD_COND_INITIALIZER;   // a job was queued or a buffer freed
 static uint64_t worker_us, swap_us, placeholder_us;
 static unsigned worker_reads;
+static unsigned tiny_hits, lightmap_opened, lightmap_claimed, lightmap_source, lightmap_read;
+// Lightmaps the port already holds in its source cache: the worker copies them
+// from there (registered by the texture LOD module; host tests leave it unset).
+static void *(*source_clone)(uint32_t offset, uint32_t size, size_t *length);
+void gangstar_atlas_stream_set_source(void *(*clone)(uint32_t, uint32_t, size_t *)) { source_clone = clone; }
 
 static const char *const archive_paths[2] = {
     "ux0:/data/gangstarrio/main.12030.com.gameloft.android.ANMP.GloftG4HM.obb",
@@ -52,11 +60,46 @@ static uint64_t now_us(void) { return rio_atlas_test_now(); }
 
 static void release(RioAtlasJob *job) { free(job->data); job->data = NULL; }
 
+#ifdef __vita__
+// vitaGL reorders every ETC1 level into GPU (swizzled) order inside
+// glCompressedTexImage2D; for a 2048 chain that was most of an ~11 ms swap on
+// the frame thread. The worker does it instead, with vitaGL's own routine and
+// arguments, and the swap then uploads with a plain copy.
+void SwizzleTexDataETC1(uint8_t *dst, uint8_t *src, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t tile);
+extern int vgl_etc1_preswizzled;
+static unsigned char *preswizzle(unsigned char *data, uint32_t read_size) {
+    uint32_t width = rio_lod_u32(data + 16), height = rio_lod_u32(data + 12), levels = rio_lod_u32(data + 28);
+    if (!width || !height || (width & (width - 1)) || (height & (height - 1))) return NULL;
+    unsigned char *out = malloc(128 + (size_t)read_size);
+    if (!out) return NULL;
+    memcpy(out, data, 128);
+    uint32_t at = 128, end = 128 + read_size;
+    for (uint32_t level = 0; level < levels; ++level) {
+        uint32_t bytes = rio_atlas_level_bytes(width, height);
+        if (at + bytes > end) break;
+        // In 4x4 blocks, as vitaGL passes them (its ALIGNBLOCK(n, 4) is (n + 3) / 4).
+        uint32_t w = rio_atlas_blocks(width), h = rio_atlas_blocks(height);
+        uint32_t tile = rio_atlas_blocks(width < height ? width : height);
+        if ((uint64_t)w * h * 8u != bytes) { free(out); return NULL; }
+        SwizzleTexDataETC1(out + at, data + at, 0, 0, w, h, w, tile);
+        at += bytes;
+        if (width > 1) width >>= 1;
+        if (height > 1) height >>= 1;
+    }
+    if (at != end) { free(out); return NULL; }   // not the exact chain: upload it the normal way
+    return out;
+}
+#endif
+
 // Worker: full reads of queued jobs, oldest first. Touches only QUEUED/READING jobs.
 static void *worker(void *unused) {
     (void)unused;
 #ifdef __vita__
-    sceKernelChangeThreadPriority(0, 191);
+    // Below the game's audio threads (191): copies and swizzling are CPU-bound,
+    // and an audio thread starved while holding its emitter lock made the frame
+    // thread wait 132 ms in vox::EmitterObj::IsPlaying (20 Dec 2026).
+    sceKernelChangeThreadPriority(0, 220);
 #endif
     for (;;) {
         pthread_mutex_lock(&lock);
@@ -83,20 +126,43 @@ static void *worker(void *unused) {
         RioAtlasJob *job = &table.jobs[slot];
         if (job->cancelled) { job->state = RIO_ATLAS_READY; pthread_mutex_unlock(&lock); continue; }
         job->state = RIO_ATLAS_READING;
-        int archive = job->archive; uint32_t offset = job->offset;
+        int archive = job->archive, lightmap = job->lightmap, full = job->full; uint32_t offset = job->offset, size = job->size;
         uint32_t read_offset = job->read_offset, read_size = job->read_size;
         unsigned char header[128]; memcpy(header, job->header, sizeof(header));
         pthread_mutex_unlock(&lock);
 
         // data = the target chain's header + its levels (the whole entry for full targets).
         uint64_t began = now_us();
-        unsigned char *data = malloc(128 + (size_t)read_size);
-        int fd = archive_fd(worker_fds, archive);
-        int ok = data && fd >= 0 && read_exact(fd, data + 128, read_size, (uint64_t)offset + read_offset);
-        if (ok) memcpy(data, header, sizeof(header));
-        else { free(data); data = NULL; }
+        unsigned char *data = NULL; int ok = 0, copied = 0;
+        if (lightmap && source_clone && archive == 0 && read_offset == 128) {
+            // A full lightmap is the entry's exact bytes: the source cache copy is the same data.
+            size_t length = 0;
+            data = source_clone(offset, size, &length);
+            if (data && length == 128 + (size_t)read_size) ok = copied = 1;
+            else { free(data); data = NULL; }
+        }
+        if (!ok) {
+            data = malloc(128 + (size_t)read_size);
+            int fd = archive_fd(worker_fds, archive);
+            ok = data && fd >= 0 && read_exact(fd, data + 128, read_size, (uint64_t)offset + read_offset);
+            if (ok) memcpy(data, header, sizeof(header));
+            else { free(data); data = NULL; }
+        }
+
+        int swizzled = 0;
+#ifdef __vita__
+        // Full atlases keep their original bytes: they go on to the hot cache.
+        if (ok && (lightmap || !full)) {
+            unsigned char *ordered = preswizzle(data, read_size);
+            if (ordered) { free(data); data = ordered; swizzled = 1; }
+        }
+#else
+        (void)full;
+#endif
 
         pthread_mutex_lock(&lock);
+        if (lightmap && ok) { if (copied) ++lightmap_source; else ++lightmap_read; }
+        job->swizzled = swizzled;
         job->data = data;
         job->state = ok ? RIO_ATLAS_READY : RIO_ATLAS_FAILED;
         worker_us += now_us() - began; ++worker_reads;
@@ -135,13 +201,122 @@ static int read_header(int fd, int archive, uint32_t offset, uint32_t size, unsi
 void gangstar_atlas_stream_test_reset_headers(void) { memset(header_cache, 0, sizeof(header_cache)); }
 #endif
 
+/* Resident placeholders (main archive district textures).
+ *
+ * A first-time open used to read the entry's small-mip tail synchronously: on
+ * hardware a ~11 KB read cost up to 52 ms when the card was busy (42 opens,
+ * 385 ms on a favela-Copacabana drive, 18 Dec 2026). A background thread reads
+ * each listed entry's header and RIO_ATLAS_TINY_EDGE tail once (~2.7 KB each);
+ * an open then needs no storage access at all. */
+typedef struct {
+    uint32_t offset, size, length;      // length: placeholder bytes in blob (0 = not loaded)
+    unsigned char header[128];          // the entry's own header
+    unsigned char *blob;                // placeholder DDS: reduced header + tail levels
+    atomic_int ready;
+} RioTinyEntry;
+static RioTinyEntry *tiny;
+static unsigned tiny_count;
+static atomic_uint tiny_ready;
+static uint32_t tiny_tag;               // frame thread, under `lock`
+
+// Once, before the fill starts. Entries sorted by offset, all in the main archive.
+int gangstar_atlas_stream_tiny_init(const uint32_t *offsets, const uint32_t *sizes, unsigned count) {
+    if (tiny || !count || !offsets || !sizes) return 0;
+    for (unsigned i = 1; i < count; ++i) if (offsets[i] <= offsets[i - 1]) return 0;
+    RioTinyEntry *entries = calloc(count, sizeof(*entries));
+    if (!entries) return 0;
+    for (unsigned i = 0; i < count; ++i) { entries[i].offset = offsets[i]; entries[i].size = sizes[i]; }
+    tiny = entries; tiny_count = count;
+    return 1;
+}
+static int raw_read(int fd, void *buffer, uint32_t size, uint64_t offset) {
+    uint32_t done = 0;
+    while (done < size) {
+#ifdef __vita__
+        // Frame-thread demand reads go first.
+        while (gangstar_archive_demand_busy()) sceKernelDelayThread(2000);
+#endif
+        ssize_t n = pread(fd, (char *)buffer + done, size - done, (off_t)(offset + done));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        done += (uint32_t)n;
+    }
+    return 1;
+}
+// Fills every listed entry from `fd` (a plain descriptor: these reads bypass the
+// archive block cache, so they evict nothing). Adjacent entries share one read:
+// the tail of one and the header of the next. Returns the entries loaded.
+unsigned gangstar_atlas_stream_tiny_fill(int fd) {
+    unsigned loaded = 0, have_next = 0; unsigned char next_header[128];
+    for (unsigned i = 0; i < tiny_count; ++i) {
+        RioTinyEntry *e = &tiny[i];
+        unsigned char header[128]; RioTextureLod plan;
+        int known = have_next;
+        if (known) memcpy(header, next_header, 128);
+        have_next = 0;
+        if (atomic_load_explicit(&e->ready, memory_order_acquire)) continue;
+        if (!known && !raw_read(fd, header, 128, e->offset)) continue;
+        if (!rio_lod_plan_edge(header, e->size, &plan, RIO_ATLAS_TINY_EDGE)) continue;
+        uint32_t tail = plan.output_size - 128;
+        int adjacent = i + 1 < tiny_count && tiny[i + 1].offset == e->offset + e->size;
+        unsigned char *blob = malloc(plan.output_size + (adjacent ? 128u : 0u));
+        if (!blob || !raw_read(fd, blob + 128, tail + (adjacent ? 128u : 0u), (uint64_t)e->offset + 128 + plan.skip)) {
+            free(blob); continue;
+        }
+        if (adjacent) { memcpy(next_header, blob + 128 + tail, 128); have_next = 1; }
+        memcpy(blob, plan.header, 128);
+        memcpy(e->header, header, 128); e->blob = blob; e->length = plan.output_size;
+        atomic_store_explicit(&e->ready, 1, memory_order_release);
+        atomic_fetch_add(&tiny_ready, 1);
+        ++loaded;
+    }
+    return loaded;
+}
+static const RioTinyEntry *tiny_find(uint32_t offset, uint32_t size) {
+    unsigned first = 0, count = tiny_count;
+    while (count) {
+        unsigned half = count / 2;
+        if (tiny[first + half].offset < offset) { first += half + 1; count -= half + 1; }
+        else count = half;
+    }
+    if (first >= tiny_count || tiny[first].offset != offset || tiny[first].size != size) return NULL;
+    return atomic_load_explicit(&tiny[first].ready, memory_order_acquire) ? &tiny[first] : NULL;
+}
+
+#ifdef __vita__
+static void *tiny_thread(void *unused) {
+    (void)unused;
+    sceKernelChangeThreadPriority(0, 230);   // below the streaming worker
+    uint64_t began = now_us();
+    int fd = open(archive_paths[0], O_RDONLY);
+    unsigned loaded = fd >= 0 ? gangstar_atlas_stream_tiny_fill(fd) : 0;
+    if (fd >= 0) close(fd);
+    size_t bytes = 0;
+    for (unsigned i = 0; i < tiny_count; ++i) bytes += tiny[i].length;
+    l_warn("RIO_ATLAS_TINY loaded=%u listed=%u bytes=%u elapsed_us=%llu", loaded, tiny_count, (unsigned)bytes,
+        (unsigned long long)(now_us() - began));
+    return NULL;
+}
+void gangstar_atlas_stream_tiny_start(void) {
+    static int started;
+    if (started || !tiny) return;
+    started = 1;
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, tiny_thread, NULL)) pthread_detach(thread);
+}
+#endif
+
 // Frame thread, from the OBB entry-open hook. Returns an owned placeholder DDS
 // (header + the entry's own mips up to placeholder_edge) or NULL for the normal
 // path. target_edge 0 swaps in the full entry; otherwise its chain up to that edge.
-void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
-    unsigned placeholder_edge, uint32_t *length) {
+// A resident placeholder, when loaded, replaces placeholder_edge (no read).
+static void *open_job(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
+    unsigned placeholder_edge, uint32_t *length, int lightmap) {
     if (archive < 0 || archive > 1 || size < 128 || !length) return NULL;
-    if (target_edge && placeholder_edge >= target_edge) return NULL;
+    const RioTinyEntry *resident = archive == 0 ? tiny_find(offset, size) : NULL;
+    if (resident && target_edge && RIO_ATLAS_TINY_EDGE >= target_edge) resident = NULL;
+    if (lightmap && !resident) return NULL;   // lightmaps never read on the frame thread
+    if (!resident && target_edge && placeholder_edge >= target_edge) return NULL;
     uint64_t began = now_us();
     pthread_mutex_lock(&lock);
     int slot = rio_atlas_reserve(&table);
@@ -150,17 +325,25 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, un
     pthread_mutex_unlock(&lock);
 
     unsigned char header[128]; RioTextureLod plan, target; unsigned char *placeholder = NULL;
-    int fd = archive_fd(frame_fds, archive);
-    int ok = fd >= 0 && ensure_worker() && read_header(fd, archive, offset, size, header) &&
-        rio_lod_plan_edge(header, size, &plan, placeholder_edge);
+    int ok;
+    if (resident) {
+        memcpy(header, resident->header, 128);
+        plan.skip = 0; plan.output_size = resident->length; memcpy(plan.header, resident->blob, 128);
+        ok = ensure_worker() && (placeholder = malloc(plan.output_size)) != NULL;
+        if (ok) memcpy(placeholder, resident->blob, plan.output_size);
+    } else {
+        int fd = archive_fd(frame_fds, archive);
+        ok = fd >= 0 && ensure_worker() && read_header(fd, archive, offset, size, header) &&
+            rio_lod_plan_edge(header, size, &plan, placeholder_edge);
+        if (ok) {
+            placeholder = malloc(plan.output_size);
+            ok = placeholder && read_exact(fd, placeholder + 128, plan.output_size - 128, (uint64_t)offset + 128 + plan.skip);
+            if (ok) memcpy(placeholder, plan.header, 128);
+        }
+    }
     // The swap target: the reduced chain when it differs from the entry, else the whole entry.
     int full = !(ok && target_edge && rio_lod_plan_edge(header, size, &target, target_edge));
     if (ok && full) { target.skip = 0; target.output_size = size; memcpy(target.header, header, 128); }
-    if (ok) {
-        placeholder = malloc(plan.output_size);
-        ok = placeholder && read_exact(fd, placeholder + 128, plan.output_size - 128, (uint64_t)offset + 128 + plan.skip);
-        if (ok) memcpy(placeholder, plan.header, 128);
-    }
     uint32_t width = ok ? rio_lod_u32(plan.header + 16) : 0, height = ok ? rio_lod_u32(plan.header + 12) : 0;
     ok = ok && rio_atlas_level_bytes(width, height) >= RIO_ATLAS_SIGNATURE;
 
@@ -173,7 +356,9 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, un
     }
     *job = (RioAtlasJob){.state = RIO_ATLAS_QUEUED, .archive = archive, .offset = offset, .size = size,
         .born_us = now_us(), .signature_level_bytes = rio_atlas_level_bytes(width, height),
-        .read_offset = 128 + target.skip, .read_size = target.output_size - 128, .full = full};
+        .read_offset = 128 + target.skip, .read_size = target.output_size - 128, .full = full, .lightmap = lightmap};
+    if (resident) { rio_atlas_tag(placeholder, plan.output_size, ++tiny_tag); ++tiny_hits; }
+    if (lightmap) ++lightmap_opened;
     memcpy(job->header, target.header, sizeof(job->header));
     memcpy(job->signature, placeholder + 128, RIO_ATLAS_SIGNATURE);
     {   // Whole-level hashes of the placeholder's level 0 and level 1.
@@ -190,11 +375,22 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, un
     *length = plan.output_size;
     return placeholder;
 }
+void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
+    unsigned placeholder_edge, uint32_t *length) {
+    return open_job(archive, offset, size, target_edge, placeholder_edge, length, 0);
+}
+// Lightmaps (kept whole): a resident placeholder now, the original entry from
+// the worker (copied from the source cache when it holds it). NULL when the
+// entry has no resident placeholder yet: the caller keeps its normal path.
+void *gangstar_atlas_stream_open_lightmap(uint32_t offset, uint32_t size, uint32_t *length) {
+    return open_job(0, offset, size, 0, RIO_ATLAS_TINY_EDGE, length, 1);
+}
 
 void gangstar_atlas_stream_uploaded(unsigned level, unsigned format, uint32_t bytes, const void *data, unsigned bound) {
     if (level || format != RIO_ATLAS_FORMAT) return;
     pthread_mutex_lock(&lock);
     int slot = rio_atlas_claim(&table, level, format, bytes, data, bound, now_us());
+    if (slot >= 0 && table.jobs[slot].lightmap) ++lightmap_claimed;
     if (slot >= 0 && table.jobs[slot].state == RIO_ATLAS_QUEUED) pthread_cond_signal(&work);
     pthread_mutex_unlock(&lock);
 }
@@ -221,6 +417,7 @@ static void swap(RioAtlasJob *job) {
         if (width > 1) width >>= 1;
         if (height > 1) height >>= 1;
     }
+    vgl_etc1_preswizzled = job->swizzled;
     for (uint32_t level = 0; level < levels; ++level) {
         uint32_t bytes = rio_atlas_level_bytes(width, height);
         if (p + bytes > end) break;
@@ -230,6 +427,7 @@ static void swap(RioAtlasJob *job) {
         if (width > 1) width >>= 1;
         if (height > 1) height >>= 1;
     }
+    vgl_etc1_preswizzled = 0;
     glBindTexture(GL_TEXTURE_2D, (GLuint)previous);
 }
 #else
@@ -258,7 +456,9 @@ void gangstar_atlas_stream_frame(void) {
         swap_us += now_us() - began;
         uploaded += rio_atlas_job_bytes(&job);
         // A full target is the entry's exact bytes: keep it for the next reopen.
-        if (!job.full || !gangstar_texture_hot_offer(job.archive, job.offset, job.size, job.data)) free(job.data);
+        // Lightmaps stay out of it: the source cache already keeps the ones worth keeping.
+        if (!job.full || job.lightmap || !gangstar_texture_hot_offer(job.archive, job.offset, job.size, job.data))
+            free(job.data);
     }
 }
 
@@ -296,12 +496,15 @@ void gangstar_atlas_stream_report(void) {
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) parked_now += table.jobs[i].state == RIO_ATLAS_PARKED;
     l_info("RIO_ATLAS_STREAM opened=%u claimed=%u late_claims=%u swapped=%u cancelled=%u parked=%u expired=%u "
         "failed=%u busy=%u ineligible=%u unmatched_256=%u pending=%u parked_now=%u claim_wait_max_us=%llu "
-        "placeholder_us=%llu worker_reads=%u worker_us=%llu swap_us=%llu header_hits=%u header_reads=%u",
+        "placeholder_us=%llu worker_reads=%u worker_us=%llu swap_us=%llu header_hits=%u header_reads=%u "
+        "tiny_ready=%u tiny_hits=%u lightmap_opened=%u lightmap_claimed=%u lightmap_source=%u lightmap_read=%u",
         table.opened, table.claimed, table.late_claims, table.swapped, table.cancelled, table.parked, table.expired,
         table.failed, table.busy, table.ineligible, table.unmatched, pending, parked_now,
         (unsigned long long)table.claim_wait_max_us, (unsigned long long)placeholder_us, worker_reads,
-        (unsigned long long)worker_us, (unsigned long long)swap_us, header_hits, header_reads);
+        (unsigned long long)worker_us, (unsigned long long)swap_us, header_hits, header_reads,
+        atomic_load(&tiny_ready), tiny_hits, lightmap_opened, lightmap_claimed, lightmap_source, lightmap_read);
     header_hits = header_reads = 0;
+    tiny_hits = lightmap_opened = lightmap_claimed = lightmap_source = lightmap_read = 0;
     table.opened = table.claimed = table.swapped = table.cancelled = table.expired = table.failed = 0;
     table.busy = table.ineligible = table.parked = table.late_claims = table.unmatched = worker_reads = 0;
     table.claim_wait_max_us = 0; placeholder_us = worker_us = swap_us = 0;

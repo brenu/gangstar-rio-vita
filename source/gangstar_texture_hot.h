@@ -67,11 +67,16 @@ static inline void rio_hot_drop(RioHotCache *c, RioHotEntry *e) {
     c->bytes -= e->key.size; --c->count;
     free(e->data); memset(e, 0, sizeof(*e));
 }
+/* Never evicted once loaded: the patch OBB's exterior_favela_alpha.tga (not
+ * ETC1, so no placeholder path). It is opened rarely, so LRU evicted it before
+ * use, and its 1 MB synchronous read then cost 91 ms in one frame on hardware
+ * (favela drive, 20 Dec 2026). */
+static inline int rio_hot_keep(RioHotKey key) { return key.archive == 1 && key.size == 1048620u; }
 // Evicts the least recently used entry no engine file is reading; 0 when none.
 static inline int rio_hot_evict_oldest(RioHotCache *c) {
     unsigned oldest = RIO_HOT_SLOTS;
     for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i)
-        if (c->entries[i].data && !c->entries[i].pins &&
+        if (c->entries[i].data && !c->entries[i].pins && !rio_hot_keep(c->entries[i].key) &&
             (oldest == RIO_HOT_SLOTS || c->entries[i].age < c->entries[oldest].age)) oldest = i;
     if (oldest == RIO_HOT_SLOTS) return 0;
     rio_hot_drop(c, &c->entries[oldest]); ++c->evicted;

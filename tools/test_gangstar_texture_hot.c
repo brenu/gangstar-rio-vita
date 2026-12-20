@@ -81,6 +81,15 @@ static void policy(void) {
     assert(!rio_hot_store(&p, (RioHotKey){1, 1, RIO_HOT_MIN_BYTES}, extra, 0)); free(extra);
     for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i) assert(rio_hot_unpin(&p, p.entries[i].data));
     rio_hot_trim(&p, 0, 0); assert(!p.count && !p.pinned);
+    // The patch favela texture stays through any pressure; others still go.
+    {
+        RioHotKey keep = {1, 15873, 1048620u}, other = {1, 99, 174904u};
+        assert(rio_hot_keep(keep) && !rio_hot_keep(other) && !rio_hot_keep((RioHotKey){0, 15873, 1048620u}));
+        assert(rio_hot_store(&p, keep, filled(keep.size, 5), 0) && rio_hot_store(&p, other, filled(other.size, 6), 0));
+        rio_hot_trim(&p, 0, RIO_HOT_HEAP_WATERMARK * 2);
+        assert(p.count == 1 && rio_hot_find(&p, keep));
+        rio_hot_drop(&p, rio_hot_find(&p, keep)); assert(!p.count);
+    }
 }
 
 /* ---- reader against a fake archive ----------------------------------- */

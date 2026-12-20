@@ -22,6 +22,7 @@ with tempfile.TemporaryDirectory(prefix='rio-task-read-') as temp:
 static int main_thread=1,logs;
 static int gangstar_wait_is_main(void){return main_thread;}
 static void stream_residency_snapshot(uintptr_t p){(void)p;}
+static void resource_load_trace(const char *n,uint64_t e){(void)n;(void)e;}
 static void gangstar_fs_trace_path(const char *p){(void)p;}
 #define l_info(...) (++logs)
 ''' +context+r'''

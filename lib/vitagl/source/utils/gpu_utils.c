@@ -731,6 +731,10 @@ static int gpu_keep_etc_prefix(texture *tex,int level,SceGxmTextureFormat format
 #endif
 }
 
+// Set by the port around uploads of ETC1 levels it swizzled itself (power-of-two
+// levels, SwizzleTexDataETC1 with the same arguments as below).
+int vgl_etc1_preswizzled;
+
 void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed) {
     const int profile_etc=(format==SCE_GXM_TEXTURE_FORMAT_ETC1_1BGR);
     uint64_t profile_begin=upload_clock(profile_etc);
@@ -947,6 +951,10 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
 					break;
                 case SCE_GXM_TEXTURE_FORMAT_ETC1_1BGR:
                     profile_begin=upload_clock(profile_etc);
+                    // Already in GPU order (swizzled by the caller off the GL thread).
+                    if (vgl_etc1_preswizzled && aligned_width == w && aligned_height == h && (int)image_size == mip_size)
+                        vgl_fast_memcpy(mip_data, data, image_size);
+                    else
 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
                     upload_stage(2,profile_begin,image_size);
 					break;

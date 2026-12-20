@@ -27,6 +27,7 @@
 #ifndef RIO_CACHE_PROTECT_BLOCKS
 #define RIO_CACHE_PROTECT_BLOCKS (RIO_CACHE_BLOCKS * 3 / 8)   // 6 MiB of the 16 MiB cache
 #endif
+#define RIO_CACHE_PROTECT_EXTRA 8
 #define RIO_CACHE_PROTECT_SEEN_BYTES 256   // 2048 blocks: 64 MiB at 32 KiB blocks
 typedef ssize_t (*RioArchiveReadAt)(void *, void *, size_t, uint64_t);
 typedef struct {
@@ -56,6 +57,10 @@ typedef struct {
     // Protected blocks filled from storage (bit per block from protect_begin),
     // so diagnostic runs can list the animation blocks to warm ahead of time.
     unsigned char protect_seen[RIO_CACHE_PROTECT_SEEN_BYTES], protect_reported[RIO_CACHE_PROTECT_SEEN_BYTES];
+    // Further protected ranges in the same archive (single entries loaded on
+    // the frame thread, e.g. script-spawned vehicle models), within the same limit.
+    uint64_t protect_extra[RIO_CACHE_PROTECT_EXTRA][2];
+    unsigned protect_extra_count;
 } RioArchiveCache;
 int rio_archive_cache_init(RioArchiveCache *, void *memory);
 int rio_archive_cache_init_blocks(RioArchiveCache *, void *memory, unsigned blocks);
@@ -63,6 +68,8 @@ ssize_t rio_archive_cache_read(RioArchiveCache *, int archive, uint64_t file_siz
     void *destination, size_t count, uint64_t offset, RioArchiveReadAt, void *context);
 RioArchiveStats rio_archive_cache_stats(RioArchiveCache *);
 void rio_archive_cache_protect(RioArchiveCache *, int archive, uint64_t begin, uint64_t end, unsigned limit_blocks);
+// One more protected range (after rio_archive_cache_protect); 0 when the list is full.
+int rio_archive_cache_protect_extra(RioArchiveCache *, uint64_t begin, uint64_t end);
 // Protected blocks filled from storage since the previous call (archive offsets).
 unsigned rio_archive_cache_protect_new_fills(RioArchiveCache *, uint64_t *offsets, unsigned max);
 
@@ -76,6 +83,8 @@ int gangstar_archive_stat(const char *path, struct stat *out); // -2: use ordina
 void gangstar_archive_note_open(const uint64_t stage_us[5]);
 void gangstar_archive_open_report(void);
 void gangstar_archive_warm_protected(const uint32_t *kib, unsigned count);
+// Protects main-OBB entries ({offset, size}) in the archive cache and loads them now.
+void gangstar_archive_warm_entries(const uint32_t (*entries)[2], unsigned count);
 ssize_t gangstar_archive_read(int fd, void *buffer, size_t size);
 ssize_t gangstar_archive_pread(int fd, void *buffer, size_t size, off_t offset);
 off_t gangstar_archive_seek(int fd, off_t offset, int whence);

@@ -5,8 +5,22 @@
 #include <limits.h>
 
 static int protected_offset(const RioArchiveCache *cache, int archive, uint64_t offset) {
-    return cache->protect_limit && archive == cache->protect_archive &&
-        offset + RIO_CACHE_BLOCK_SIZE > cache->protect_begin && offset < cache->protect_end;
+    if (!cache->protect_limit || archive != cache->protect_archive) return 0;
+    if (offset + RIO_CACHE_BLOCK_SIZE > cache->protect_begin && offset < cache->protect_end) return 1;
+    for (unsigned i = 0; i < cache->protect_extra_count; ++i)
+        if (offset + RIO_CACHE_BLOCK_SIZE > cache->protect_extra[i][0] && offset < cache->protect_extra[i][1]) return 1;
+    return 0;
+}
+int rio_archive_cache_protect_extra(RioArchiveCache *cache, uint64_t begin, uint64_t end) {
+    pthread_mutex_lock(&cache->lock);
+    int ok = end > begin && cache->protect_extra_count < RIO_CACHE_PROTECT_EXTRA;
+    if (ok) {
+        cache->protect_extra[cache->protect_extra_count][0] = begin;
+        cache->protect_extra[cache->protect_extra_count][1] = end;
+        ++cache->protect_extra_count;
+    }
+    pthread_mutex_unlock(&cache->lock);
+    return ok;
 }
 void rio_archive_cache_protect(RioArchiveCache *cache, int archive, uint64_t begin, uint64_t end, unsigned limit) {
     pthread_mutex_lock(&cache->lock);
@@ -16,6 +30,8 @@ void rio_archive_cache_protect(RioArchiveCache *cache, int archive, uint64_t beg
     pthread_mutex_unlock(&cache->lock);
 }
 static void note_protect_fill(RioArchiveCache *cache, uint64_t block_start) {
+    // Only the main range is reported (the extra ranges are listed in the source).
+    if (block_start + RIO_CACHE_BLOCK_SIZE <= cache->protect_begin || block_start >= cache->protect_end) return;
     uint64_t index = (block_start - cache->protect_begin / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE) / RIO_CACHE_BLOCK_SIZE;
     if (index < RIO_CACHE_PROTECT_SEEN_BYTES * 8u) cache->protect_seen[index >> 3] |= (unsigned char)(1u << (index & 7));
 }
