@@ -48,6 +48,7 @@ static int atlas_stream_candidate(const char *name, uint32_t size) {
 void gangstar_texture_hot_report(void);
 void gangstar_texture_hot_preloading(int on);
 #include "gangstar_texture_hot_preload.h"
+#include "gangstar_anim_warm.h"
 #endif
 #include "gangstar_district_manifest.h"
 #include "gangstar_asset_perf.h"
@@ -283,7 +284,7 @@ static uintptr_t pak_vtable;
 static unsigned route_hits, route_misses, route_learned, route_failed, route_packed_misses, route_skipped;
 static atomic_uint route_max_readers, route_max_folders;
 #ifdef GANGSTAR_DIRECT_ASSET_PATHS
-typedef struct { uintptr_t reader, file; unsigned generation; RioPathIndex index; } RioNativePathIndex;
+typedef struct { uintptr_t reader, file; unsigned generation; uint32_t fingerprint; RioPathIndex index; } RioNativePathIndex;
 static RioNativePathIndex path_indexes[4];
 #ifdef GANGSTAR_AUDIO_DIRECT_PATHS
 /* Only accessed under the verified outer native filesystem write lock.
@@ -292,6 +293,9 @@ static RioNativePathIndex audio_path_indexes[4];
 static atomic_uint audio_path_opened,audio_path_missing,audio_path_fallback;
 #endif
 static unsigned path_hits, path_missing, path_fallback;
+// Why entry indexes were dropped: another reader or file in the slot, or this
+// reader's table changed across a generation; and generations that kept it.
+static unsigned path_drop_reader, path_drop_table, path_kept;
 static uint64_t path_us, path_worst;
 static uintptr_t probe_20(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 #if !defined(GANGSTAR_RELEASE_BUILD) && defined(GANGSTAR_SMALL_LIGHTMAPS) && defined(__vita__)
@@ -373,9 +377,22 @@ static int direct_path_open(uintptr_t out, uintptr_t parent, const char *query, 
         unsigned slot=(unsigned)((at-first)/4);
         uintptr_t file=*(uintptr_t *)(reader+8);
         unsigned generation=route_generation_ready?atomic_load(&route_generation):0;
-        if (indexes[slot].reader!=reader || indexes[slot].file!=file || indexes[slot].generation!=generation) {
+        if (indexes[slot].reader!=reader || indexes[slot].file!=file) {
             rio_path_index_clear(&indexes[slot].index);
             indexes[slot].reader=reader; indexes[slot].file=file; indexes[slot].generation=generation;
+            indexes[slot].fingerprint=rio_path_entries_fingerprint((const RioPakEntry *)entries,(end-entries)/16);
+            if(main_index)++path_drop_reader;
+        } else if (indexes[slot].generation!=generation) {
+            // Folder archives come and go while districts stream; this reader's
+            // own table normally survives, and rehashing it costs ~50 ms. The
+            // folder index still rebuilds through the route stamp.
+            uint32_t fingerprint=rio_path_entries_fingerprint((const RioPakEntry *)entries,(end-entries)/16);
+            if (fingerprint!=indexes[slot].fingerprint) {
+                rio_path_index_clear(&indexes[slot].index);
+                indexes[slot].reader=reader; indexes[slot].file=file;
+                if(main_index)++path_drop_table;
+            } else if(main_index)++path_kept;
+            indexes[slot].generation=generation; indexes[slot].fingerprint=fingerprint;
         }
         RioPathIndex *index=&indexes[slot].index;
         if (!rio_path_index_prepare(index,(const RioPakEntry *)entries,(end-entries)/16,
@@ -1143,6 +1160,10 @@ static void preload_world_sources(uintptr_t manager) {
         gangstar_texture_hot_report();
     }
 #endif
+    // Pedestrian animation blocks first read while driving (district entries)
+    // cost 60-160 ms card reads on the frame thread; load them here instead.
+    static int anim_warmed;
+    if(!anim_warmed){anim_warmed=1;gangstar_archive_warm_protected(rio_anim_warm_kib,RIO_ANIM_WARM_COUNT);}
     world_source_preload_done=ready==requested;
     l_info("RIO_SOURCE_PREWARM requested=%u ready=%u missing=%u original=%u expected_bytes=%u elapsed_us=%llu",
         requested,ready,missing,original,expected_bytes,
@@ -1912,10 +1933,10 @@ void gangstar_native_reuse_report(void) {
         entries_built+=path_indexes[i].index.entry_builds; folders_built+=path_indexes[i].index.folder_builds;
         path_indexes[i].index.entry_builds=path_indexes[i].index.folder_builds=0;
     }
-    l_info("RIO_DIRECT_PATH frame=%u opened=%u packed_missing=%u fallback=%u entry_builds=%u folder_builds=%u elapsed_us=%llu worst_us=%llu",
+    l_info("RIO_DIRECT_PATH frame=%u opened=%u packed_missing=%u fallback=%u entry_builds=%u folder_builds=%u elapsed_us=%llu worst_us=%llu dropped_reader=%u dropped_table=%u kept=%u",
         reuse_frame,path_hits,path_missing,path_fallback,entries_built,folders_built,
-        (unsigned long long)path_us,(unsigned long long)path_worst);
-    path_hits=path_missing=path_fallback=0; path_us=path_worst=0;
+        (unsigned long long)path_us,(unsigned long long)path_worst,path_drop_reader,path_drop_table,path_kept);
+    path_hits=path_missing=path_fallback=0; path_us=path_worst=0; path_drop_reader=path_drop_table=path_kept=0;
 #endif
 #if defined(GANGSTAR_NATIVE_STARTUP_PROFILE) && defined(GANGSTAR_TEXTURE_REF_CACHE)
     pin_report();

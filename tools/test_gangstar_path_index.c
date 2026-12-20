@@ -82,6 +82,23 @@ int main(void) {
     assert(rio_path_index_find(&index,"file123.tga",0)==reference(large,5000,"file123.tga",0,dirs,10));
     rio_path_index_clear(&background);
     assert(rio_path_index_find(&index,"file123.tga",0)==reference(large,5000,"file123.tga",0,dirs,10));
+    /* A new search-folder list (another archive added) reuses the entry
+       index: only the folder index rebuilds, and lookups follow the new list.
+       The table fingerprint stays; replacing a name pointer changes it. */
+    uint32_t fingerprint=rio_path_entries_fingerprint(large,5000);
+    unsigned entry_builds=index.entry_builds,folder_builds=index.folder_builds;
+    const char *grown[]={"d9","d3","d1","d0","d2","d4","d5","d6","d7","d8","extra"};
+    assert(rio_path_index_prepare(&index,large,5000,0,grown,11,300));
+    assert(index.entry_builds==entry_builds && index.folder_builds==folder_builds+1);
+    for (unsigned i=0;i<5000;i+=97) {
+        char query[32]; snprintf(query,sizeof(query),"file%03u.tga",i);
+        assert(rio_path_index_find(&index,query,0)==reference(large,5000,query,0,grown,11));
+    }
+    assert(rio_path_entries_fingerprint(large,5000)==fingerprint);
+    const char *saved=large[17].name; char copy[64]; strcpy(copy,saved); large[17].name=copy;
+    assert(rio_path_entries_fingerprint(large,5000)!=fingerprint);
+    large[17].name=saved;
+    assert(rio_path_entries_fingerprint(large,4999)!=fingerprint);
     rio_path_index_clear(&index); free(names); free(large);
-    puts("Direct asset paths: native exact/folder priority, duplicate names, case folding, 1300 folders, collisions, metadata changes and fallback passed");
+    puts("Direct asset paths: native exact/folder priority, duplicate names, case folding, 1300 folders, collisions, metadata changes, entry index kept across folder changes, table fingerprint and fallback passed");
 }

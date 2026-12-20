@@ -20,6 +20,12 @@ int main(void) {
     snprintf(path,sizeof(path),"%s_packEtc.backup/foo",root);assert(!rio_loose_index_missing(path));
     snprintf(path,sizeof(path),"%s_packEtc/../saves/foo",root);assert(!rio_loose_index_missing(path));
     snprintf(path,sizeof(path),"%s_packEtc/./foo",root);assert(!rio_loose_index_missing(path));
+    /* The engine's lightmap alpha probe: a leading "./" is the root itself. */
+    snprintf(path,sizeof(path),"%s./_packetc/industrial_lightmap00_alpha.tga",root);assert(rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s././_packRes/foo",root);assert(rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s./_packetc/../saves/foo",root);assert(!rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s./saves/Missions.sav",root);assert(!rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s.//_packetc/foo",root);assert(!rio_loose_index_missing(path));
     snprintf(path,sizeof(path),"%smain.obb",root);assert(!rio_loose_index_missing(path));
     snprintf(path,sizeof(path),"%ssaves/Missions.sav",root);assert(!rio_loose_index_missing(path));
     /* Single names directly in the root: only scanned entries stay live. */

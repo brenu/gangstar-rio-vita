@@ -27,6 +27,14 @@ static inline const char *rio_path_base(const char *name) {
     for (const char *s=name; *s; ++s) if (*s=='/' || *s=='\\') p=s+1;
     return p;
 }
+/* Identity of a reader's entry table: the name pointers the index was built
+ * from. Adding or removing other archives leaves it unchanged, so the entry
+ * index can be kept; a table rebuilt in place (new names) changes it. */
+static inline uint32_t rio_path_entries_fingerprint(const RioPakEntry *entries, size_t count) {
+    uint32_t h = 2166136261u ^ (uint32_t)count;
+    for (size_t i=0; i<count; ++i) h = (h ^ (uint32_t)(uintptr_t)entries[i].name) * 16777619u;
+    return h;
+}
 static inline void rio_path_index_clear(RioPathIndex *p) {
     free(p->next); free(p->folder_next); *p=(RioPathIndex){0};
 }

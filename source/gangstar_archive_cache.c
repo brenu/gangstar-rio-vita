@@ -15,6 +15,24 @@ void rio_archive_cache_protect(RioArchiveCache *cache, int archive, uint64_t beg
     cache->protect_limit = end > begin ? limit : 0;
     pthread_mutex_unlock(&cache->lock);
 }
+static void note_protect_fill(RioArchiveCache *cache, uint64_t block_start) {
+    uint64_t index = (block_start - cache->protect_begin / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE) / RIO_CACHE_BLOCK_SIZE;
+    if (index < RIO_CACHE_PROTECT_SEEN_BYTES * 8u) cache->protect_seen[index >> 3] |= (unsigned char)(1u << (index & 7));
+}
+unsigned rio_archive_cache_protect_new_fills(RioArchiveCache *cache, uint64_t *offsets, unsigned max) {
+    unsigned n = 0;
+    pthread_mutex_lock(&cache->lock);
+    uint64_t base = cache->protect_begin / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE;
+    for (unsigned i = 0; i < RIO_CACHE_PROTECT_SEEN_BYTES * 8u && n < max; ++i) {
+        unsigned char bit = (unsigned char)(1u << (i & 7));
+        if ((cache->protect_seen[i >> 3] & bit) && !(cache->protect_reported[i >> 3] & bit)) {
+            cache->protect_reported[i >> 3] |= bit;
+            offsets[n++] = base + (uint64_t)i * RIO_CACHE_BLOCK_SIZE;
+        }
+    }
+    pthread_mutex_unlock(&cache->lock);
+    return n;
+}
 int rio_archive_cache_init(RioArchiveCache *cache, void *memory) {
     return rio_archive_cache_init_blocks(cache,memory,RIO_CACHE_BLOCKS);
 }
@@ -163,6 +181,7 @@ retry: ;
                 cache->blocks[victim+j]=(RioArchiveBlock){.archive=archive,
                     .offset=block_start,.length=length,.valid=1,.age=++cache->age,
                     .protect=protected_offset(cache,archive,block_start)};
+                if (cache->blocks[victim+j].protect) note_protect_fill(cache, block_start);
             }
             cache->stats.fills+=batch;
             cache->stats.miss_bytes += take;

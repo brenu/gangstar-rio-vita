@@ -257,6 +257,26 @@ static int gangstar_main(void) {
         uint64_t swap_begin = sceKernelGetProcessTimeWide();
 #endif
         gl_swap();
+#if defined(GANGSTAR_RELEASE_BUILD) && defined(GANGSTAR_RELEASE_PERF_LOG)
+        {   // Release FPS only: one line per 5 s, so release can be measured on its own.
+            static uint64_t window_begin, last_end, worst;
+            static unsigned frames, over50, over100;
+            uint64_t now = sceKernelGetProcessTimeWide();
+            if (last_end) {
+                uint64_t d = now - last_end;
+                if (d > worst) worst = d;
+                over50 += d > 50000; over100 += d > 100000; ++frames;
+            } else window_begin = now;
+            last_end = now;
+            if (now - window_begin >= 5000000 && frames) {
+                uint64_t span = now - window_begin;
+                unsigned fps10 = (unsigned)((uint64_t)frames * 10000000u / span);
+                l_warn("RIO_PERF_RELEASE frames=%u fps=%u.%u frame_us=%u worst_us=%u over50ms=%u over100ms=%u",
+                    frames, fps10 / 10, fps10 % 10, (unsigned)(span / frames), (unsigned)worst, over50, over100);
+                window_begin = now; frames = over50 = over100 = 0; worst = 0;
+            }
+        }
+#endif
 #ifndef GANGSTAR_RELEASE_BUILD
         uint64_t swap_end = sceKernelGetProcessTimeWide();
         last_swap_end=swap_end;

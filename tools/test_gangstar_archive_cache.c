@@ -135,6 +135,22 @@ int main(void) {
             check(&p, UINT64_C(1600000000) + (uint64_t)i * RIO_CACHE_BLOCK_SIZE, 512);
         st = rio_archive_cache_stats(&cache);
         assert(st.protected_blocks <= 5 && st.protected_blocks >= 4);
+        // Every protected block filled from storage is reported once, in order, as an
+        // archive offset; unprotected fills never are.
+        {
+            uint64_t fills[64]; unsigned n = rio_archive_cache_protect_new_fills(&cache, fills, 64);
+            const uint64_t first = base / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE;
+            assert(n >= 14);
+            for (unsigned i = 0; i < n; ++i) {
+                assert(fills[i] % RIO_CACHE_BLOCK_SIZE == 0 && fills[i] + RIO_CACHE_BLOCK_SIZE > base && fills[i] < end);
+                if (i) assert(fills[i] > fills[i - 1]);
+            }
+            assert(fills[0] == first && fills[1] == first + 5 * RIO_CACHE_BLOCK_SIZE);
+            assert(rio_archive_cache_protect_new_fills(&cache, fills, 64) == 0);
+            check(&p, base + (uint64_t)60 * RIO_CACHE_BLOCK_SIZE, 10);
+            assert(rio_archive_cache_protect_new_fills(&cache, fills, 64) == 1 &&
+                   fills[0] == first + 60 * RIO_CACHE_BLOCK_SIZE);
+        }
         // Unprotected reads still use the rest of the cache normally.
         check(&p, UINT64_C(1700000000), 512); before = p.calls;
         check(&p, UINT64_C(1700000000) + 600, 512); assert(p.calls == before);
@@ -142,5 +158,5 @@ int main(void) {
     }
     pthread_cond_destroy(&cache.changed);
     pthread_mutex_destroy(&cache.lock); free(memory);
-    puts("Archive cache: byte accuracy, boundaries, shared handles, archive isolation, EOF, short reads, EINTR, failed fills, LRU, protected range within its limit and concurrency passed");
+    puts("Archive cache: byte accuracy, boundaries, shared handles, archive isolation, EOF, short reads, EINTR, failed fills, LRU, protected range within its limit, protected fill reporting and concurrency passed");
 }

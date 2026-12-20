@@ -27,6 +27,7 @@
 #ifndef RIO_CACHE_PROTECT_BLOCKS
 #define RIO_CACHE_PROTECT_BLOCKS (RIO_CACHE_BLOCKS * 3 / 8)   // 6 MiB of the 16 MiB cache
 #endif
+#define RIO_CACHE_PROTECT_SEEN_BYTES 256   // 2048 blocks: 64 MiB at 32 KiB blocks
 typedef ssize_t (*RioArchiveReadAt)(void *, void *, size_t, uint64_t);
 typedef struct {
     uint64_t offset, age;
@@ -52,6 +53,9 @@ typedef struct {
     int protect_archive;
     uint64_t protect_begin, protect_end;
     unsigned protect_limit;
+    // Protected blocks filled from storage (bit per block from protect_begin),
+    // so diagnostic runs can list the animation blocks to warm ahead of time.
+    unsigned char protect_seen[RIO_CACHE_PROTECT_SEEN_BYTES], protect_reported[RIO_CACHE_PROTECT_SEEN_BYTES];
 } RioArchiveCache;
 int rio_archive_cache_init(RioArchiveCache *, void *memory);
 int rio_archive_cache_init_blocks(RioArchiveCache *, void *memory, unsigned blocks);
@@ -59,6 +63,8 @@ ssize_t rio_archive_cache_read(RioArchiveCache *, int archive, uint64_t file_siz
     void *destination, size_t count, uint64_t offset, RioArchiveReadAt, void *context);
 RioArchiveStats rio_archive_cache_stats(RioArchiveCache *);
 void rio_archive_cache_protect(RioArchiveCache *, int archive, uint64_t begin, uint64_t end, unsigned limit_blocks);
+// Protected blocks filled from storage since the previous call (archive offsets).
+unsigned rio_archive_cache_protect_new_fills(RioArchiveCache *, uint64_t *offsets, unsigned max);
 
 void gangstar_archive_init(void);
 int gangstar_archive_demand_busy(void);
@@ -69,6 +75,7 @@ int gangstar_archive_stat(const char *path, struct stat *out); // -2: use ordina
 // Diagnostic: per-stage microseconds of one OBB fopen (shared, fdopen, stream, buffer, other).
 void gangstar_archive_note_open(const uint64_t stage_us[5]);
 void gangstar_archive_open_report(void);
+void gangstar_archive_warm_protected(const uint32_t *kib, unsigned count);
 ssize_t gangstar_archive_read(int fd, void *buffer, size_t size);
 ssize_t gangstar_archive_pread(int fd, void *buffer, size_t size, off_t offset);
 off_t gangstar_archive_seek(int fd, off_t offset, int whence);

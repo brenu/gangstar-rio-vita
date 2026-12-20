@@ -116,6 +116,11 @@ int rio_loose_index_missing(const char *path) {
             return 1;
         }
     }
+    /* The engine probes "<root>./_packetc/<name>_alpha.tga" for every
+       lightmap and atlas; a leading "./" is the root itself. Each probe that
+       reaches the card costs 7-95 ms on the frame thread. "." or ".." deeper
+       in the path still goes to storage. */
+    while(p[0]=='.' && separator(p[1]))p+=2;
     if(special_components(p))return 0;
     unsigned bit=component(p,"_packEtc")?1u:component(p,"_packRes")?2u:0;
     if(!(mask&bit))return 0;

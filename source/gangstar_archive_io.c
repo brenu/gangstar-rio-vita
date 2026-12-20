@@ -721,6 +721,39 @@ void gangstar_archive_note_open(const uint64_t stage_us[5]) {
     }
     pthread_mutex_unlock(&open_timing_lock);
 }
+// Loads listed main-OBB blocks (KiB offsets, ascending) into the protected
+// cache range on the loading screen, so the first spawn of each pedestrian
+// animation no longer reads the memory card on the frame thread.
+// Contiguous blocks are read together, at most 256 KiB per physical read.
+void gangstar_archive_warm_protected(const uint32_t *kib, unsigned count) {
+    if (!cache.block_count || !count) return;
+    uint64_t began = trace_clock();
+    int fd = open(archive_paths[0], O_RDONLY);
+    if (fd < 0) { l_warn("RIO_ANIM_WARM open failed"); return; }
+    unsigned char *buffer = malloc(256u * 1024u);
+    if (!buffer) { close(fd); return; }
+    struct BackingContext context = {.fd = fd, .archive = 0, .tracing = 1};
+    unsigned blocks = 0, reads = 0, failed = 0;
+    for (unsigned i = 0; i < count;) {
+        uint64_t start = (uint64_t)kib[i] * 1024u / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE, end = start;
+        while (i < count) {
+            uint64_t block = (uint64_t)kib[i] * 1024u / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE;
+            if (block < start || block > end || block + RIO_CACHE_BLOCK_SIZE - start > 256u * 1024u) break;
+            if (block == end) { end += RIO_CACHE_BLOCK_SIZE; ++blocks; }
+            ++i;
+        }
+        if (end == start) { ++i; continue; }   // out of order entry: skip
+        if (end > archive_sizes[0]) end = archive_sizes[0];
+        ssize_t n = rio_archive_cache_read(&cache, 0, archive_sizes[0], buffer, (size_t)(end - start),
+            start, backing_read, &context);
+        ++reads; failed += n != (ssize_t)(end - start);
+    }
+    free(buffer); close(fd);
+    (void)began; (void)blocks; (void)reads; (void)failed;
+    l_info("RIO_ANIM_WARM listed=%u blocks=%u reads=%u failed=%u disk_bytes=%llu elapsed_us=%llu",
+        count, blocks, reads, failed, (unsigned long long)context.disk_bytes,
+        (unsigned long long)(trace_clock() - began));
+}
 void gangstar_archive_open_report(void) {
     pthread_mutex_lock(&open_timing_lock);
     __typeof__(open_timing) t = open_timing;
@@ -771,6 +804,15 @@ void gangstar_archive_report(void) {
         (unsigned long long)s.direct_bytes);
     l_info("RIO_CACHE_PROTECT blocks=%u limit=%u hit_bytes=%llu miss_bytes=%llu", s.protected_blocks,
         cache.protect_limit, (unsigned long long)s.protected_hit_bytes, (unsigned long long)s.protected_miss_bytes);
+    {
+        uint64_t fills[32]; unsigned n;
+        while ((n = rio_archive_cache_protect_new_fills(&cache, fills, 32))) {
+            char line[32 * 11 + 1]; size_t used = 0; line[0] = 0;
+            for (unsigned i = 0; i < n; ++i)
+                used += (size_t)snprintf(line + used, sizeof(line) - used, i ? ",%u" : "%u", (unsigned)(fills[i] / 1024u));
+            l_info("RIO_PROTECT_FILL kib=%s", line);
+        }
+    }
     for (unsigned i = 0; i < trace_count; ++i) {
         struct ReadTrace *t = &traces[i];
         (void)t;
