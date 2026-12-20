@@ -66,5 +66,14 @@ int main(void) {
     float remainder = 0.9f;
     assert(gangstar_camera_delta(0, 1.0f/60, &remainder) == 0 && remainder == 0);
     assert(gangstar_camera_delta(1, 10, &remainder) <= 21); // no resume jump
-    puts("Gangstar analog: deadzone, diagonal speed, walking/aircraft directions, aircraft neutral and frame-independent camera passed");
+    assert(gangstar_bike_pitch(0) == 0);
+    assert(gangstar_bike_pitch(GANGSTAR_BIKE_PITCH_DEADZONE) == 0); // diagonal steer
+    assert(gangstar_bike_pitch(-GANGSTAR_BIKE_PITCH_DEADZONE) == 0);
+    assert(gangstar_bike_pitch(1) == 1);    // stick down: wheelie, as aircraft pull back
+    assert(gangstar_bike_pitch(-1) == -1);  // stick up: lean forward
+    assert(gangstar_bike_pitch(2) == 1 && gangstar_bike_pitch(-2) == -1);
+    float half = gangstar_bike_pitch(GANGSTAR_BIKE_PITCH_DEADZONE + (1 - GANGSTAR_BIKE_PITCH_DEADZONE) / 2);
+    assert(fabsf(half - 0.5f) < 0.00001f);
+    assert(gangstar_bike_pitch(0.9f) != 2.0f); // Character::Update ignores 2.0
+    puts("Gangstar analog: deadzone, diagonal speed, walking/aircraft directions, aircraft neutral, bike pitch and frame-independent camera passed");
 }

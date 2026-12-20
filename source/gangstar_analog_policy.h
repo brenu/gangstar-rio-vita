@@ -24,6 +24,19 @@ static inline void gangstar_aircraft_axes(float angle,float strength,float *x,fl
     *y=cosf(angle)*strength;
 }
 
+// Motorcycle rider pitch, as DrivingControlHandler::handleAcceleration writes
+// it to Character+0x610 from device tilt: [-1, 1]. Vita Y grows down. On
+// hardware, negative pitch (stick up) gave the wheelie, so the sign is flipped
+// to match the aircraft: stick down (pull back) wheelies, stick up leans
+// forward. The vertical deadzone keeps diagonal steering from changing pitch.
+#define GANGSTAR_BIKE_PITCH_DEADZONE 0.35f
+static inline float gangstar_bike_pitch(float y) {
+    float magnitude = fminf(fabsf(y), 1.0f);
+    if (magnitude <= GANGSTAR_BIKE_PITCH_DEADZONE) return 0;
+    magnitude = (magnitude - GANGSTAR_BIKE_PITCH_DEADZONE) / (1.0f - GANGSTAR_BIKE_PITCH_DEADZONE);
+    return y > 0 ? magnitude : -magnitude;
+}
+
 // Match the Android PowerA camera's 20 units/frame at 60 Hz. Accumulate the
 // fractional part so slow stick movement survives its integer scroll API.
 static inline int gangstar_camera_delta(float axis, float seconds, float *remainder) {

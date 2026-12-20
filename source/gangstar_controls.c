@@ -34,6 +34,10 @@ static void (*move_camera)(void *, int, int);
 static void (*reset_camera_touch)(void *);
 static void **application, **player_instance;
 static int (*player_fallen)(void *);
+static void *(*character_vehicle)(const void *);
+static int (*character_driving)(const void *);
+static uint32_t moto_vtable;
+static int bike_pitching;
 static uint32_t stick_move_vtable, stick_release_vtable, steer_vtable;
 static uint32_t pedal_vtable, virtual_vtable;
 static RioPadActions actions, recovery_actions;
@@ -200,6 +204,23 @@ static void ignore_driving_tilt(void *handler, const void *event) {
     // The aircraft handler is also disabled below; jetpack remains original.
 }
 
+// Android motorcycles take rider pitch only from the tilt handler disabled
+// above: it writes Character+0x610, Character::Update copies that to +0x6ac,
+// and Vehicle::_handleDriverLean reads it for the wheelie with the throttle
+// held. Feed the left stick's vertical axis instead, on bikes only.
+static void update_bike_pitch(int mode, float y) {
+    unsigned char *player=*player_instance;
+    unsigned char *vehicle=player && mode==2 && character_driving(player) ?
+        character_vehicle(player) : NULL;
+    uint32_t vtable=0;
+    if(vehicle)memcpy(&vtable,vehicle,sizeof(vtable));
+    float pitch=vtable==moto_vtable ? gangstar_bike_pitch(y) : 0;
+    // Write neutral once after leaning, then leave the field to the game.
+    if(player && (pitch!=0 || bike_pitching))
+        memcpy(player+0x610,&pitch,sizeof(pitch));
+    bike_pitching=player && pitch!=0;
+}
+
 static void aircraft_stick(void *handler,const StickEvent *event) {
     // Verified FlyingControlHandler::handleAcceleration writes target +0x90
     // and +0x94. Player Helicopter::UpdatePhysic converts these axes into rotor
@@ -226,6 +247,9 @@ void gangstar_controls_init(void) {
     near_item = (void *)required("_ZNK11CHudManager10isNearItemEv");
     player_instance=(void *)required("_ZN6Player8s_playerE");
     player_fallen=(void *)required("_ZN9Character10isFallDownEv");
+    character_vehicle=(void *)required("_ZNK9Character10getVehicleEv");
+    character_driving=(void *)required("_ZNK9Character9isDrivingEv");
+    moto_vtable=required("_ZTV4Moto")+8;
     getup_active = (void *)required("_ZNK11CHudManager19isGetupButtonActiveEv");
     event_instance = (void *)required("_ZN12EventManager11getInstanceEv");
     raise_event = (void *)required("_ZN12EventManager5raiseERK6IEvent");
@@ -290,7 +314,7 @@ void gangstar_controls_init(void) {
     if(memcmp((void *)flying_stick,stick_expected,sizeof(stick_expected)))
         fatal_error("Gangstar controls: unsupported aircraft stick handler");
     hook_addr(flying_stick,(uintptr_t)aircraft_stick);
-    l_info("Gangstar controls: left stick walk/steer, right stick camera, Square attack only, R accelerate/L brake while driving; car/aircraft tilt disabled; left stick aircraft pitch/roll");
+    l_info("Gangstar controls: left stick walk/steer, right stick camera, Square attack only, R accelerate/L brake while driving; left stick down bike wheelie/up lean forward; car/aircraft tilt disabled; left stick aircraft pitch/roll");
 }
 
 void gangstar_controls_stick(ControlsStickId which, float x, float y) {
@@ -354,6 +378,7 @@ void gangstar_controls_poll(void) {
     rio_pad_actions(&actions,mode==3?2:mode,physical,send_button,NULL);
     if (jetpack) rio_jetpack_sprint(&actions,was_held,send_button,NULL);
     rio_pad_actions(&recovery_actions,recovering?1:0,physical&RIO_TRIANGLE,send_recovery_button,NULL);
+    if (game_loaded() && in_game()) update_bike_pitch(mode, sticks[0][1]);
     if (!mode) return;
     float x = sticks[0][0], y = sticks[0][1];
     if (mode >= 2) {

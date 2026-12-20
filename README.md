@@ -15,7 +15,7 @@ You need your own copy of the supported Android game. The repository and VPK do 
 
 | Control | On foot | Driving |
 | --- | --- | --- |
-| Left stick | Move | Steer |
+| Left stick | Move | Steer; on motorcycles, down with R pulls a wheelie, up leans forward |
 | Right stick | Camera | Camera |
 | Cross (hold) | Sprint | Nitro (release; when available) |
 | Square (hold) | Punch or fire | Fire |
