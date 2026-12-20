@@ -13,6 +13,8 @@ code=r'''
 #include "gangstar_texture_lod.h"
 #include "gangstar_pak_lookup.h"
 #define l_info(...) ((void)0)
+#define OPEN_PATH(p) ((void)0)
+#define OPEN_NAME(n) ((void)0)
 typedef uintptr_t (*Call)(uintptr_t,uintptr_t,uintptr_t,uintptr_t);
 static struct {Call original;} probes[21];
 static uintptr_t direct_file_vtable;

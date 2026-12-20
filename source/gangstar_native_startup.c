@@ -29,6 +29,9 @@
 void *gangstar_texture_hot_get(int archive, uint64_t offset, uint32_t size);
 #ifdef GANGSTAR_ATLAS_STREAMING
 void *gangstar_texture_hot_peek(int archive, uint64_t offset, uint32_t size);
+void gangstar_texture_hot_unuse(void *data);
+void gangstar_texture_hot_dispose(void *control);
+void gangstar_texture_hot_share(void (*original_dispose)(void *));
 void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
     unsigned placeholder_edge, uint32_t *length);
 int gangstar_texture_lod_cached(uint32_t offset, uint32_t size);
@@ -291,6 +294,13 @@ static atomic_uint audio_path_opened,audio_path_missing,audio_path_fallback;
 static unsigned path_hits, path_missing, path_fallback;
 static uint64_t path_us, path_worst;
 static uintptr_t probe_20(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(GANGSTAR_SMALL_LIGHTMAPS) && defined(__vita__)
+// Diagnostic builds time every entry open, including the path index's own calls.
+static uintptr_t probe_20_timed(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+#define PROBE_20_CALL probe_20_timed
+#else
+#define PROBE_20_CALL probe_20
+#endif
 #endif
 static struct Capture {
     uintptr_t reader, file;
@@ -386,7 +396,7 @@ static int direct_path_open(uintptr_t out, uintptr_t parent, const char *query, 
         if (found>=0) {
             // Keep native file construction, ownership, source mip reduction
             // and archive seek locking. Only filename resolution is replaced.
-            probe_20(out,reader,(uintptr_t)found,extra);
+            PROBE_20_CALL(out,reader,(uintptr_t)found,extra);
             if (!*(uintptr_t *)out) { if(main_index)++path_fallback; return 0; }
             if(routes) {
                 rio_route_store(routes,parent,stamp,query,reader,index->entries[found].name);
@@ -434,7 +444,7 @@ static uintptr_t route_dispatch(uintptr_t out, uintptr_t parent, uintptr_t name,
         uintptr_t entries=*(uintptr_t *)(r->reader+0x20),end=*(uintptr_t *)(r->reader+0x24);
         if(r->entry>=0 && probes[20].original && end>=entries &&
             (unsigned)r->entry<(end-entries)/16) {
-            probe_20(out,r->reader,(uintptr_t)r->entry,extra);
+            PROBE_20_CALL(out,r->reader,(uintptr_t)r->entry,extra);
             if(*(uintptr_t *)out) {++route_hits;++route_entry_hits;return out;}
         }
         char resolved[RIO_ROUTE_PATH]; strcpy(resolved, r->resolved);
@@ -543,6 +553,17 @@ static void big_open_trace(uintptr_t file, const RioPakEntry *entry) {
         (unsigned)entry->extra, entry->name);
 }
 #endif
+#if !defined(GANGSTAR_RELEASE_BUILD) && defined(GANGSTAR_SMALL_LIGHTMAPS) && defined(__vita__)
+// Diagnostic path tags for the timed wrapper after probe_20 (no-ops otherwise).
+static unsigned open_path;
+static const char *open_name;
+#define OPEN_PATH(p) (open_path = (p))
+#define OPEN_NAME(n) (open_name = (n))
+#define RIO_TIMED_OPEN_HOOK 1
+#else
+#define OPEN_PATH(p) ((void)0)
+#define OPEN_NAME(n) ((void)0)
+#endif
 static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #ifdef GANGSTAR_SMALL_LIGHTMAPS
     int main = gangstar_wait_is_main();
@@ -559,6 +580,7 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #ifndef GANGSTAR_RELEASE_BUILD
             if (main) big_open_trace(file, entry);
 #endif
+            OPEN_NAME(name);
             // Image-loader tasks also open these immutable entries. Only the
             // exact car allowlist may use owned reduced readers off-thread;
             // world caches remain on the frame thread.
@@ -584,7 +606,7 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                                 GANGSTAR_TEXTURE_LOD_EDGE, 128, &placeholder_length);
                             if (placeholder) {
                                 uintptr_t result = make_memory_file(a, placeholder, placeholder_length, name, 1);
-                                if (*(uintptr_t *)a) return result;
+                                if (*(uintptr_t *)a) { OPEN_PATH(1); return result; }
                                 free(placeholder);
                             }
                         }
@@ -599,6 +621,7 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                                 // so the native file frees this buffer when released.
                                 uintptr_t result = make_memory_file(a, small, length, name, 1);
                                 if (*(uintptr_t *)a) {
+                                    OPEN_PATH(rio_lod_original_source(name) ? 3 : 2);
 #if defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD)
                                     if(rio_lod_car_name(name))l_info("RIO_CAR_READER worker=%u bytes=%u name=%s",!main,length,name);
 #endif
@@ -623,8 +646,8 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #endif
                             if (hot) {
                                 uintptr_t result = make_memory_file(a, hot, entry->size, name, 1);
-                                if (*(uintptr_t *)a) return result;
-                                free(hot);
+                                if (*(uintptr_t *)a) { OPEN_PATH(4); return result; }
+                                gangstar_texture_hot_unuse(hot);   // may be a shared cache buffer
                             }
 #ifdef GANGSTAR_ATLAS_STREAMING
                             uint32_t placeholder_length = 0;
@@ -638,7 +661,7 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #endif
                                 // An unused job expires unclaimed; the engine keeps the normal path.
                                 uintptr_t result = make_memory_file(a, placeholder, placeholder_length, name, 1);
-                                if (*(uintptr_t *)a) return result;
+                                if (*(uintptr_t *)a) { OPEN_PATH(5); return result; }
                                 free(placeholder);
                             }
 #endif
@@ -652,6 +675,48 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #endif
     return probes[20].original(a, b, c, d);
 }
+#ifdef RIO_TIMED_OPEN_HOOK
+/* Diagnostic: time spent in the OBB entry-open hook per path (frame thread).
+ * The engine profiler counts it as CColladaFactory::createImage's own time. */
+enum { OPEN_NATIVE, OPEN_LOD_PLACEHOLDER, OPEN_LOD_SYNC, OPEN_LIGHTMAP_SYNC, OPEN_HOT_HIT, OPEN_ATLAS_PLACEHOLDER,
+    OPEN_PATHS };
+static const char *const open_path_names[OPEN_PATHS] = {"native", "lod_placeholder", "lod_sync", "lightmap_sync",
+    "hot_hit", "atlas_placeholder"};
+static struct { unsigned calls; uint64_t us, worst; } open_paths[OPEN_PATHS];
+static struct { uint64_t us; unsigned path; char name[48]; } open_slowest[8];
+static uintptr_t probe_20_timed(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
+    if (!gangstar_wait_is_main()) return probe_20(a, b, c, d);
+    open_path = OPEN_NATIVE; open_name = NULL;
+    uint64_t began = sceKernelGetProcessTimeWide();
+    uintptr_t result = probe_20(a, b, c, d);
+    uint64_t us = sceKernelGetProcessTimeWide() - began;
+    unsigned p = open_path < OPEN_PATHS ? open_path : OPEN_NATIVE;
+    ++open_paths[p].calls; open_paths[p].us += us; if (us > open_paths[p].worst) open_paths[p].worst = us;
+    unsigned low = 0;
+    for (unsigned i = 1; i < 8; ++i) if (open_slowest[i].us < open_slowest[low].us) low = i;
+    if (us > open_slowest[low].us) {
+        open_slowest[low].us = us; open_slowest[low].path = p;
+        const char *n = open_name ? open_name : "?"; const char *base = strrchr(n, '/');
+        snprintf(open_slowest[low].name, sizeof(open_slowest[low].name), "%s", base ? base + 1 : n);
+    }
+    return result;
+}
+void gangstar_open_path_report(void) {
+    for (unsigned p = 0; p < OPEN_PATHS; ++p) if (open_paths[p].calls)
+        l_info("RIO_OPEN_PATH path=%s calls=%u us=%llu worst_us=%llu", open_path_names[p], open_paths[p].calls,
+            (unsigned long long)open_paths[p].us, (unsigned long long)open_paths[p].worst);
+    for (unsigned i = 0; i < 8; ++i) if (open_slowest[i].us >= 5000)
+        l_info("RIO_OPEN_SLOW us=%llu path=%s name=%s", (unsigned long long)open_slowest[i].us,
+            open_path_names[open_slowest[i].path], open_slowest[i].name);
+    memset(open_paths, 0, sizeof(open_paths)); memset(open_slowest, 0, sizeof(open_slowest));
+}
+#define PROBE_20_ENTRY probe_20_timed
+#else
+#ifndef GANGSTAR_RELEASE_BUILD
+void gangstar_open_path_report(void) {}   // diagnostic builds without the timed hook
+#endif
+#define PROBE_20_ENTRY probe_20
+#endif
 // Bounded, main-thread-only history. Exact names avoid hash collisions;
 // object addresses are observations, not proof of native object lifetimes.
 static unsigned reuse_frame, reuse_count, reuse_dropped;
@@ -1767,7 +1832,7 @@ static uintptr_t stream_partial_mips(uintptr_t out,uintptr_t texture,uintptr_t m
  return original(out,texture,mapped,key,filename,level,flag);
 }
 static NativeCall wrappers[] = {probe_0, probe_1, probe_2, probe_3, probe_4, probe_5, probe_6, probe_7,
-    probe_8, probe_9, probe_10, probe_11, probe_12, probe_13, probe_14, probe_15, probe_16, probe_17, probe_18, probe_19, probe_20, probe_21, probe_22, probe_23, probe_24, probe_25, probe_26, probe_27, probe_28, probe_29, probe_30, probe_31, probe_32, probe_33, probe_34, probe_35, probe_36, (NativeCall)probe_37, (NativeCall)probe_38,probe_39,probe_40,probe_41,probe_42,probe_43,probe_44,probe_45,probe_46
+    probe_8, probe_9, probe_10, probe_11, probe_12, probe_13, probe_14, probe_15, probe_16, probe_17, probe_18, probe_19, PROBE_20_ENTRY, probe_21, probe_22, probe_23, probe_24, probe_25, probe_26, probe_27, probe_28, probe_29, probe_30, probe_31, probe_32, probe_33, probe_34, probe_35, probe_36, (NativeCall)probe_37, (NativeCall)probe_38,probe_39,probe_40,probe_41,probe_42,probe_43,probe_44,probe_45,probe_46
 #if defined(GANGSTAR_NATIVE_ADPCM_VERIFY) || defined(GANGSTAR_NATIVE_IMA_FAST)
     ,probe_47,probe_48,probe_49
 #endif
@@ -2160,6 +2225,22 @@ void gangstar_native_startup_install(void) {
     make_memory_file = (void *)so_symbol(&so_mod, "_ZN6glitch2io20createMemoryReadFileEPvlPKcb");
     l_info("Gangstar world sources: DDS ETC0 -> %u, native-owned reduced buffers; ready=%d",
         GANGSTAR_TEXTURE_LOD_EDGE, direct_file_vtable != 0 && make_memory_file != NULL);
+#ifdef GANGSTAR_TEXTURE_HOT_CACHE
+    {
+        // Texture-cache hits share the cached buffer with the engine's memory file:
+        // its boost::shared_ptr<char> deleter (vtable slot +16) unpins our buffers.
+        uintptr_t table = so_symbol(&so_mod, "_ZTVN5boost6detail17sp_counted_impl_pIcEE");
+        uintptr_t dispose = so_symbol(&so_mod, "_ZN5boost6detail17sp_counted_impl_pIcE7disposeEv");
+        int shared = table && dispose && *(uint32_t *)(table + 16) == dispose;
+        if (shared) {
+            gangstar_texture_hot_share((void (*)(void *))dispose);
+            uint32_t replacement = (uintptr_t)gangstar_texture_hot_dispose;
+            kuKernelCpuUnrestrictedMemcpy((void *)(table + 16), &replacement, sizeof(replacement));
+            kuKernelFlushCaches((void *)(table + 16), sizeof(replacement));
+        }
+        l_info("Gangstar texture cache: shared hits %s", shared ? "installed" : "skipped (unsupported deleter layout)");
+    }
+#endif
 #endif
 #ifdef GANGSTAR_ARCHIVE_ROUTE_CACHE
     pak_vtable = so_symbol(&so_mod, "_ZTV16CCustomPakReader");

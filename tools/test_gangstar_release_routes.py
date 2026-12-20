@@ -30,6 +30,7 @@ static int reader_present(uintptr_t p,uintptr_t r){(void)p;(void)r;return 0;}
 static uintptr_t original(uintptr_t out,uintptr_t parent,uintptr_t name,uintptr_t extra){(void)parent;(void)name;(void)extra;++native_calls;*(uintptr_t*)out=0;return out;}
 static uintptr_t loose(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d){++loose_calls;return original(a,b,c,d);}
 static uintptr_t probe_20(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d){return original(a,b,c,d);}
+#define PROBE_20_CALL probe_20
 static int direct_path_open(uintptr_t out,uintptr_t parent,const char *name,uintptr_t extra,uint64_t stamp,void *indexes,RioRouteCache *cache){
  assert(parent==123 && name && extra==0 && stamp==456);++direct_calls;
  assert(main_thread ? (indexes==path_indexes && cache==&route_cache) : (indexes==audio_path_indexes && !cache));

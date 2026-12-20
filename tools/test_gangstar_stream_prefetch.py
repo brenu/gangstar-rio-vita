@@ -44,7 +44,7 @@ static uintptr_t native(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d){assert(
 static void ptr(unsigned char *texture,unsigned offset,uintptr_t value){memcpy(texture+offset,&value,sizeof(value));}
 static void setup(unsigned char *texture,const char *name){memset(texture,0,256);int state=-1;memcpy(texture+0x84,&state,4);ptr(texture,0x78,(uintptr_t)name);ptr(texture,0x98,1);ptr(texture,0xb0,1);}
 static void wait_enter(void){struct timespec delay={0,1000000};for(unsigned i=0;i<3000 && !entered;++i)nanosleep(&delay,NULL);assert(entered);}
-static void wait_done(void){struct timespec delay={0,1000000};for(unsigned i=0;i<3000;++i){pthread_mutex_lock(&lock);int done=job.state!=1;pthread_mutex_unlock(&lock);if(done)return;nanosleep(&delay,NULL);}assert(!"worker timeout");}
+static void wait_done(void){struct timespec delay={0,1000000};for(unsigned i=0;i<3000;++i){pthread_mutex_lock(&lock);int done=1;for(unsigned j=0;j<RIO_STREAM_JOBS;++j)if(jobs[j].state==RIO_STREAM_QUEUED||jobs[j].state==RIO_STREAM_READING)done=0;pthread_mutex_unlock(&lock);if(done)return;nanosleep(&delay,NULL);}assert(!"worker timeout");}
 int main(int argc,char **argv){
  (void)argv;unsigned char texture[256],other[256];probes[57].original=native;
  setup(texture,"_packetc/copacabana_lightmap00.tga");
@@ -57,17 +57,19 @@ int main(int argc,char **argv){
  is_main=0;assert(stream_queued_highres((uintptr_t)texture,0,3,4)==77);is_main=1;
  assert(stream_queued_highres((uintptr_t)texture,1,3,4)==77);assert(!worker_started);
  assert(stream_queued_highres((uintptr_t)texture,0,3,4)==0);wait_enter();assert(prepare_calls==1);
- setup(other,"southfavela_lightmap00.tga");assert(!gangstar_stream_defer(other));
- assert(gangstar_stream_defer(texture));atomic_fetch_add(&now,2000000);assert(!gangstar_stream_defer(texture));
+ setup(other,"southfavela_lightmap00.tga");assert(gangstar_stream_defer(other)); // queued behind the first
+ assert(gangstar_stream_defer(texture));atomic_fetch_add(&now,RIO_STREAM_WAIT_US+1);assert(!gangstar_stream_defer(texture));
  memset(texture,0,256);release_job=1;wait_done(); // worker uses copied metadata, not the object.
  setup(texture,"copacabana_lightmap00.tga");assert(!gangstar_stream_defer(texture));
- cached=0;assert(!gangstar_stream_defer(texture));assert(prepare_calls==1); // no retry loop after eviction.
+ cached=0;assert(!gangstar_stream_defer(texture));assert(!gangstar_stream_defer(texture));assert(prepare_calls==2); // no retry loop after eviction.
+ assert(!gangstar_stream_defer(other)); // its one native attempt after the completed read
+ atomic_fetch_add(&now,2*RIO_STREAM_WAIT_US+1); // consumed jobs expire
  succeed=0;entered=0;assert(gangstar_stream_defer(other));wait_enter();wait_done();
- assert(!gangstar_stream_defer(other));assert(prepare_calls==2);
+ assert(!gangstar_stream_defer(other));assert(!gangstar_stream_defer(other));assert(prepare_calls==3);
  assert(stream_queued_highres((uintptr_t)other,0,3,4)==77 && forwarded==3);
  assert(!fault_scope);
 }
 ''')
  exe=d/'test';subprocess.run(['cc','-std=c11','-D_XOPEN_SOURCE=700','-O2','-Wall','-Wextra','-Werror','-DGANGSTAR_UPLOAD_STAGES','-DGANGSTAR_STREAM_PREFETCH','-DDEBUG_SOLOADER','-I'+str(d),'-Isource',str(h),'-pthread','-Wl,--wrap=pthread_create','-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True,timeout=10);subprocess.run([str(exe),'thread-failure'],check=True,timeout=10)
-print('Queued stream: exact native signature, low-res/state/material guards, no worker native pointers, one job, timeout/failure fallback and original forwarding passed')
+print('Queued stream: exact native signature, low-res/state/material guards, no worker native pointers, queued jobs, wait limit, one native attempt without retry loops, failure fallback and original forwarding passed')

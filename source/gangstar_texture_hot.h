@@ -23,13 +23,32 @@
 #define RIO_HOT_MAX_BYTES (1152u * 1024u) /* patch exterior_favela_alpha.tga is 1048620 */
 #define RIO_HOT_HEAP_WATERMARK (176u * 1024u * 1024u)
 typedef struct { int archive; uint64_t offset; uint32_t size; } RioHotKey;
-typedef struct { RioHotKey key; void *data; uint64_t age; } RioHotEntry;
+/* Shared hits (when the engine's char shared_ptr deleter is hooked): the engine's
+ * memory file reads the cached buffer itself instead of a fresh copy (a malloc and
+ * memcpy of up to 1.1 MB, ~11 ms per hit on hardware, 1 Dec 2026). `pins` counts
+ * the engine files using it; pinned entries are never evicted. `check` is a sampled
+ * hash taken at admission and verified when the last file lets go: an entry the
+ * engine modified is dropped, never served again. */
+typedef struct { RioHotKey key; void *data; uint64_t age; unsigned pins; uint64_t check; } RioHotEntry;
 typedef struct {
     RioHotEntry entries[RIO_HOT_SLOTS];
     RioHotKey seen[RIO_HOT_SEEN]; unsigned seen_next;
     size_t bytes; unsigned count; uint64_t age;
-    unsigned hits, admitted, evicted, refused;
+    unsigned hits, admitted, evicted, refused, pinned, modified;
 } RioHotCache;
+
+// Header plus 32 words spread over the entry: cheap, and an in-place decode or
+// byte swap of the buffer would change it.
+static inline uint64_t rio_hot_sample(const void *data, uint32_t size) {
+    const unsigned char *p = data; uint64_t h = 1469598103934665603ull;
+    uint32_t head = size < 128 ? size : 128;
+    for (uint32_t i = 0; i < head; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    for (uint32_t k = 0; k < 32 && size >= 4; ++k) {
+        uint32_t at = (uint32_t)(((uint64_t)(size - 4) * k) / 31u), w; memcpy(&w, p + at, 4);
+        h ^= w; h *= 1099511628211ull;
+    }
+    return h;
+}
 
 static inline int rio_hot_key_equal(RioHotKey a, RioHotKey b) {
     return a.archive == b.archive && a.offset == b.offset && a.size == b.size;
@@ -44,14 +63,34 @@ static inline RioHotEntry *rio_hot_find(RioHotCache *c, RioHotKey key) {
         }
     return NULL;
 }
-static inline void rio_hot_evict_oldest(RioHotCache *c) {
+static inline void rio_hot_drop(RioHotCache *c, RioHotEntry *e) {
+    c->bytes -= e->key.size; --c->count;
+    free(e->data); memset(e, 0, sizeof(*e));
+}
+// Evicts the least recently used entry no engine file is reading; 0 when none.
+static inline int rio_hot_evict_oldest(RioHotCache *c) {
     unsigned oldest = RIO_HOT_SLOTS;
     for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i)
-        if (c->entries[i].data && (oldest == RIO_HOT_SLOTS || c->entries[i].age < c->entries[oldest].age)) oldest = i;
-    if (oldest == RIO_HOT_SLOTS) return;
-    RioHotEntry *e = &c->entries[oldest];
-    c->bytes -= e->key.size; --c->count; ++c->evicted;
-    free(e->data); memset(e, 0, sizeof(*e));
+        if (c->entries[i].data && !c->entries[i].pins &&
+            (oldest == RIO_HOT_SLOTS || c->entries[i].age < c->entries[oldest].age)) oldest = i;
+    if (oldest == RIO_HOT_SLOTS) return 0;
+    rio_hot_drop(c, &c->entries[oldest]); ++c->evicted;
+    return 1;
+}
+// An engine file starts using the entry's buffer.
+static inline void *rio_hot_pin(RioHotCache *c, RioHotEntry *e) { ++e->pins; ++c->pinned; return e->data; }
+/* An engine file let go of `data`. Returns 1 when it was a pinned cache buffer
+ * (unpinned; dropped if modified), 0 when it is not ours (the caller frees it). */
+static inline int rio_hot_unpin(RioHotCache *c, const void *data) {
+    if (!data || !c->pinned) return 0;
+    for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i) {
+        RioHotEntry *e = &c->entries[i];
+        if (e->data != data || !e->pins) continue;
+        --e->pins; --c->pinned;
+        if (!e->pins && rio_hot_sample(e->data, e->key.size) != e->check) { rio_hot_drop(c, e); ++c->modified; }
+        return 1;
+    }
+    return 0;
 }
 // Shrink until the cache fits `limit` and the heap (excluding nothing: the
 // caller passes current heap use, which includes this cache) is under the
@@ -59,7 +98,7 @@ static inline void rio_hot_evict_oldest(RioHotCache *c) {
 static inline void rio_hot_trim(RioHotCache *c, size_t limit, size_t heap_used) {
     while (c->count && (c->bytes > limit || heap_used > RIO_HOT_HEAP_WATERMARK)) {
         size_t before = c->bytes;
-        rio_hot_evict_oldest(c);
+        if (!rio_hot_evict_oldest(c)) break;   // the rest is in use by engine files
         size_t freed = before - c->bytes;
         heap_used = heap_used > freed ? heap_used - freed : 0;
     }
@@ -78,10 +117,11 @@ static inline int rio_hot_store(RioHotCache *c, RioHotKey key, void *data, size_
         rio_hot_trim(c, RIO_HOT_LIMIT, heap_used + key.size);
         ++c->refused; return 0;
     }
-    while (c->count && (c->bytes > RIO_HOT_LIMIT - key.size || c->count == RIO_HOT_SLOTS)) rio_hot_evict_oldest(c);
+    while (c->count && (c->bytes > RIO_HOT_LIMIT - key.size || c->count == RIO_HOT_SLOTS))
+        if (!rio_hot_evict_oldest(c)) { ++c->refused; return 0; }
     for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i)
         if (!c->entries[i].data) {
-            c->entries[i] = (RioHotEntry){key, data, ++c->age};
+            c->entries[i] = (RioHotEntry){key, data, ++c->age, 0, rio_hot_sample(data, key.size)};
             c->bytes += key.size; ++c->count; ++c->admitted; return 1;
         }
     ++c->refused; return 0;

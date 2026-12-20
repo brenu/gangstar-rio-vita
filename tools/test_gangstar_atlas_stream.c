@@ -2,6 +2,7 @@
 // swap, cancellation by glDeleteTextures, expiry and a full table.
 #include "gangstar_atlas_stream.h"
 #include <assert.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,12 +15,18 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, un
 void gangstar_atlas_stream_uploaded(unsigned level, unsigned format, uint32_t bytes, const void *data, unsigned bound);
 void gangstar_atlas_stream_deleted(int count, const unsigned *names);
 void gangstar_atlas_stream_frame(void);
+void gangstar_atlas_stream_test_reset_headers(void);
 RioAtlasTable gangstar_atlas_stream_stats(void);
 
 static char path[] = "/tmp/rio-atlas-XXXXXX";
 static int file_fd = -1;
 int gangstar_archive_open_shared(const char *p) { (void)p; return dup(file_fd); }
-ssize_t gangstar_archive_pread(int fd, void *b, size_t n, off_t o) { return pread(fd, b, n, o); }
+static _Atomic unsigned pread_calls;   // frame-thread (test main thread) reads only
+static pthread_t test_main;
+ssize_t gangstar_archive_pread(int fd, void *b, size_t n, off_t o) {
+    if (pthread_equal(pthread_self(), test_main)) ++pread_calls;
+    return pread(fd, b, n, o);
+}
 
 static uint64_t clock_us = 1000;
 uint64_t rio_atlas_test_now(void) { return clock_us; }
@@ -71,6 +78,7 @@ static void settle_worker(unsigned want_ready) {
 }
 
 int main(void) {
+    test_main = pthread_self();
     uint32_t size = 0; unsigned char *entry = make_entry(&size, 1);
     assert(size == 2796344);   // the observed atlas size
     unsigned char *second = make_entry(&size, 2);
@@ -205,6 +213,7 @@ int main(void) {
     free(reused);
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) free(open_now[i]);
 
+    gangstar_atlas_stream_test_reset_headers();   // the file is rewritten below
     // Not the supported chain (bad magic): normal path, no slot kept.
     unsigned char bad[128]; memcpy(bad, entry, 128); bad[0] = 0;
     assert(pwrite(file_fd, bad, 128, 0) == 128);
@@ -222,6 +231,17 @@ int main(void) {
     t = gangstar_atlas_stream_stats();
     assert(t.ineligible == ineligible_before + 1 && swaps == 4 + RIO_ATLAS_SWAP_MAX + 1);
 
+    // A reopened entry reuses its header (one read instead of two), same placeholder bytes.
+    {
+        // First open after the reset: header + tail; the reopen reads the tail only.
+        unsigned reads_before = pread_calls;
+        unsigned char *p1 = gangstar_atlas_stream_open(0, size, size, 0, 256, &length); assert(p1);
+        assert(pread_calls - reads_before == 2);
+        unsigned char *p2 = gangstar_atlas_stream_open(0, size, size, 0, 256, &length); assert(p2);
+        assert(pread_calls - reads_before == 3 && !memcmp(p1, p2, length));
+        free(p1); free(p2);
+    }
+
     unlink(path); free(entry); free(second);
-    puts("Atlas streaming: tail placeholder plan, whole-level hash claim, worker read and one swap, engine-skipped top mip swaps without it, reduced 512 target from a 128 placeholder, delete cancels, parked late claim swaps, park expiry, byte-bounded waiting buffers, several small swaps per frame, full-table and invalid-layout fallback passed");
+    puts("Atlas streaming: tail placeholder plan, whole-level hash claim, worker read and one swap, engine-skipped top mip swaps without it, reduced 512 target from a 128 placeholder, cached headers on reopen, delete cancels, parked late claim swaps, park expiry, byte-bounded waiting buffers, several small swaps per frame, full-table and invalid-layout fallback passed");
 }

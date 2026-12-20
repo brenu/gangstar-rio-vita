@@ -20,6 +20,48 @@
 #endif
 
 static atomic_uint read_position_hits __attribute__((unused)),read_position_fallbacks;
+#include "gangstar_read_history.h"
+static __attribute__((unused)) uint64_t archive_size_of(int archive);
+#if defined(__vita__) && !defined(GANGSTAR_RELEASE_BUILD)
+#include <psp2/kernel/clib.h>
+/* Diagnostic: recent reads per thread, and every failed or short archive read.
+ * Failures go to the USB console first (sceClibPrintf): if the memory card is
+ * failing, a port.log write may block or be lost. */
+static RioReadHistory read_history;
+static atomic_uint read_failures;
+static void note_read(int fd, int archive, uint64_t offset, size_t size, ssize_t result, int error, int flags) {
+    int thread = sceKernelGetThreadId();
+    rio_read_note(&read_history, thread, fd, archive, offset, (uint32_t)size, (int)result, error, flags);
+    if (result >= 0 && (size_t)result == size) return;
+    if (result >= 0 && (uint64_t)offset + (uint64_t)result >= archive_size_of(archive)) return;   // end of file
+    unsigned n = atomic_fetch_add(&read_failures, 1);
+    if (n >= 64) return;
+    sceClibPrintf("RIO_READ_FAIL n=%u thread=0x%x fd=%d archive=%d offset=%llu size=%u result=%d errno=%d flags=%d\n",
+        n, thread, fd, archive, (unsigned long long)offset, (unsigned)size, (int)result, error, flags);
+    l_warn("RIO_READ_FAIL n=%u thread=0x%x fd=%d archive=%d offset=%llu size=%u result=%d errno=%d flags=%d",
+        n, thread, fd, archive, (unsigned long long)offset, (unsigned)size, (int)result, error, flags);
+}
+// The calling thread's newest reads, to the USB console and port.log.
+void gangstar_read_history_dump(const char *reason) {
+    RioReadRecord recent[16];
+    int thread = sceKernelGetThreadId();
+    unsigned count = rio_read_recent(&read_history, thread, recent, 16);
+    sceClibPrintf("RIO_READ_HISTORY reason=%s thread=0x%x reads=%u failures=%u\n", reason, thread, count,
+        atomic_load(&read_failures));
+    l_warn("RIO_READ_HISTORY reason=%s thread=0x%x reads=%u failures=%u", reason, thread, count,
+        atomic_load(&read_failures));
+    for (unsigned i = 0; i < count; ++i) {
+        const RioReadRecord *r = &recent[i];
+        sceClibPrintf("RIO_READ_HISTORY_ENTRY back=%u seq=%u fd=%d archive=%d offset=%u size=%u result=%d errno=%d flags=%d\n",
+            i, r->sequence, r->fd, r->archive, r->offset, r->size, r->result, r->error, r->flags);
+        l_warn("RIO_READ_HISTORY_ENTRY back=%u seq=%u fd=%d archive=%d offset=%u size=%u result=%d errno=%d flags=%d",
+            i, r->sequence, r->fd, r->archive, r->offset, r->size, r->result, r->error, r->flags);
+    }
+}
+#define NOTE_READ(fd, archive, offset, size, result, error, flags) note_read(fd, archive, offset, size, result, error, flags)
+#else
+#define NOTE_READ(fd, archive, offset, size, result, error, flags) ((void)0)
+#endif
 static atomic_int trace_thread;
 static unsigned trace_frame;
 static GangstarArchiveFrame frame_stats;
@@ -119,6 +161,7 @@ static atomic_int enabled;
 static atomic_uint active_demand;
 int gangstar_archive_demand_busy(void) {return atomic_load(&active_demand)!=0;}
 static const uint64_t archive_sizes[] = {UINT64_C(2119380688), UINT64_C(3709754)};
+static __attribute__((unused)) uint64_t archive_size_of(int archive) { return archive_sizes[archive & 1]; }
 static const char *archive_paths[] = {
     "ux0:/data/gangstarrio/main.12030.com.gameloft.android.ANMP.GloftG4HM.obb",
     "ux0:/data/gangstarrio/patch.12136.com.gameloft.android.ANMP.GloftG4HM.obb"
@@ -411,10 +454,11 @@ ssize_t gangstar_archive_read(int fd, void *buffer, size_t size) {
     atomic_fetch_add(&active_demand, 1);
     uint64_t query_started=context.audio?trace_clock():0;
     off_t offset;
+    int position_cached = h->shared;
     if(h->shared)offset=h->known_offset;else
 #if defined(GANGSTAR_ARCHIVE_READ_POSITION_CACHE) || defined(GANGSTAR_ARCHIVE_VIRTUAL_CURSOR)
     if(h->stream && h->offset_valid && !h->exposed) {
-        offset=h->known_offset;
+        offset=h->known_offset; position_cached=1;
         atomic_fetch_add(&read_position_hits,1);
     } else
 #endif
@@ -445,9 +489,13 @@ ssize_t gangstar_archive_read(int fd, void *buffer, size_t size) {
         }
     }
     int archive = h->archive;
+    int read_flags = (h->shared ? RIO_READ_SHARED : 0) | (position_cached ? RIO_READ_CACHED_POS : 0) |
+        (h->dirty ? RIO_READ_DEFERRED : 0);
+    (void)read_flags;
     atomic_fetch_sub(&active_demand, 1);
     release(h);
     int saved_errno = errno;
+    NOTE_READ(fd, archive, (uint64_t)offset, size, result, saved_errno, read_flags);
     if(context.audio)trace_audio_phase(RIO_AUDIO_CACHE,trace_clock()-started);
     trace_read(&context, archive, offset, size, result, started);
     errno = saved_errno;
@@ -469,6 +517,7 @@ ssize_t gangstar_archive_pread(int fd, void *buffer, size_t size, off_t offset) 
     atomic_fetch_sub(&active_demand, 1);
     release(h);
     int saved_errno = errno;
+    NOTE_READ(fd, archive, (uint64_t)(offset < 0 ? 0 : offset), size, result, saved_errno, RIO_READ_PREAD);
     if(context.audio)trace_audio_phase(RIO_AUDIO_CACHE,trace_clock()-started);
     trace_read(&context, archive, offset, size, result, started);
     errno = saved_errno;

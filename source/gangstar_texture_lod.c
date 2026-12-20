@@ -63,6 +63,51 @@ static int read_exact(int fd, void *data, size_t length, uint64_t offset,int bac
     return 1;
 }
 #endif
+#ifdef GANGSTAR_SMALL_LIGHTMAPS
+/* Reduced car textures (rio_lod_car_name) stay out of the shared source cache
+ * so they never displace its fixed preload, but every car spawn re-read them
+ * on the frame thread (100-124 ms each, hardware 1 Dec 2026). Keep the few
+ * of them in a small cache of their own. Callers hold source_lock. */
+#define RIO_CAR_CACHE_SLOTS 8u
+static struct { int archive; uint64_t offset; uint32_t size, length; void *data; uint64_t age; } car_cache[RIO_CAR_CACHE_SLOTS];
+static uint64_t car_age;
+static unsigned car_hits, car_stores;
+static void *car_cache_clone(int archive, uint64_t offset, uint32_t size, uint32_t *length) {
+    for (unsigned i = 0; i < RIO_CAR_CACHE_SLOTS; ++i)
+        if (car_cache[i].data && car_cache[i].archive == archive && car_cache[i].offset == offset && car_cache[i].size == size) {
+            void *copy = malloc(car_cache[i].length);
+            if (!copy) return NULL;
+            memcpy(copy, car_cache[i].data, car_cache[i].length);
+            car_cache[i].age = ++car_age; ++car_hits;
+            *length = car_cache[i].length;
+            return copy;
+        }
+    return NULL;
+}
+static void car_cache_store(int archive, uint64_t offset, uint32_t size, const void *data, uint32_t length) {
+#ifdef __vita__
+    if (gangstar_heap_used_recent() + length > 192u * 1024u * 1024u) return;   // same watermark as the source cache
+#endif
+    unsigned slot = 0;
+    for (unsigned i = 0; i < RIO_CAR_CACHE_SLOTS; ++i) {
+        if (car_cache[i].data && car_cache[i].archive == archive && car_cache[i].offset == offset && car_cache[i].size == size) return;
+        if (!car_cache[i].data) { slot = i; break; }
+        if (car_cache[i].age < car_cache[slot].age) slot = i;
+    }
+    void *copy = malloc(length);
+    if (!copy) return;
+    memcpy(copy, data, length);
+    free(car_cache[slot].data);
+    car_cache[slot].archive = archive; car_cache[slot].offset = offset; car_cache[slot].size = size;
+    car_cache[slot].length = length; car_cache[slot].data = copy; car_cache[slot].age = ++car_age; ++car_stores;
+}
+static size_t car_cache_clear(void) {
+    size_t freed = 0;
+    for (unsigned i = 0; i < RIO_CAR_CACHE_SLOTS; ++i)
+        if (car_cache[i].data) { freed += car_cache[i].length; free(car_cache[i].data); car_cache[i].data = NULL; }
+    return freed;
+}
+#endif
 static const void *texture_source_get(int archive, uint64_t offset, uint32_t size,
     const char *name, uint32_t *output_size, int original, int background) {
 #ifdef GANGSTAR_SMALL_LIGHTMAPS
@@ -75,7 +120,12 @@ static const void *texture_source_get(int archive, uint64_t offset, uint32_t siz
     size_t cache_limit=transient_car?0:source_budget(size), cached_size=0;
     RioSourceKey key={archive,original,offset,size};
     if(background && rio_source_find(&source_cache,key)) {pthread_mutex_unlock(&source_lock);return NULL;}
-    void *cached=transient_car?NULL:rio_source_clone(&source_cache,key,&cached_size);
+    void *cached=NULL;
+    if(transient_car) {
+        uint32_t car_length=0;
+        cached=car_cache_clone(archive,offset,size,&car_length);
+        cached_size=car_length;
+    } else cached=rio_source_clone(&source_cache,key,&cached_size);
     if(cached) {
         ++source_hits;source_hit_bytes+=cached_size;++made;saved+=size-cached_size;
         if(original){++original_hits;original_hit_bytes+=size;}
@@ -119,6 +169,9 @@ static const void *texture_source_get(int archive, uint64_t offset, uint32_t siz
     memcpy(data, plan.header, 128);
     if (!read_exact(fds[archive], (char *)data + 128, plan.output_size - 128, offset + 128 + plan.skip,background)) {
         free(data); ++rejected; return NULL;
+    }
+    if (transient_car) {
+        pthread_mutex_lock(&source_lock);car_cache_store(archive,offset,size,data,plan.output_size);pthread_mutex_unlock(&source_lock);
     }
     if (!transient_car) {
     pthread_mutex_lock(&source_lock);
@@ -186,6 +239,7 @@ size_t gangstar_texture_source_relieve(size_t bytes) {
     size_t before=source_cache.bytes;
     rio_source_trim(&source_cache,before>bytes?before-bytes:0);
     size_t freed=before-source_cache.bytes;
+    if(freed<bytes)freed+=car_cache_clear();
     pthread_mutex_unlock(&source_lock);return freed;
 }
 #endif
@@ -232,6 +286,10 @@ void gangstar_texture_lod_report(unsigned frame) {
     original_streamed=0;
     original_hits=0;original_hit_bytes=0;
     pthread_mutex_lock(&source_lock);
+    {   unsigned entries=0;size_t bytes=0;
+        for(unsigned i=0;i<RIO_CAR_CACHE_SLOTS;++i)if(car_cache[i].data){++entries;bytes+=car_cache[i].length;}
+        l_info("RIO_CAR_CACHE hits=%u stores=%u entries=%u bytes=%u",car_hits,car_stores,entries,(unsigned)bytes);
+        car_hits=car_stores=0; }
     l_info("RIO_SOURCE_CACHE hits=%u misses=%u avoided_read_bytes=%llu entries=%u bytes=%u limit=%u evictions=%u",
         source_hits,source_misses,(unsigned long long)source_hit_bytes,source_cache.count,
         (unsigned)source_cache.bytes,RIO_SOURCE_CACHE_LIMIT,source_cache.evictions);

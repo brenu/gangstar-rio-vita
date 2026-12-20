@@ -425,6 +425,10 @@ static int gangstar_main(void) {
                 (unsigned)strings.destroyed,(unsigned)strings.globals,(unsigned)strings.pins);
             gangstar_archive_report();
             { void gangstar_close_report(void); gangstar_close_report(); }
+            { void gangstar_open_path_report(void); gangstar_open_path_report(); }
+#ifndef GANGSTAR_RELEASE_BUILD
+            { void gangstar_script_census_report(void); gangstar_script_census_report(); }
+#endif
 #if defined(GANGSTAR_HEIGHT_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
             { void gangstar_height_memo_report(void); gangstar_height_memo_report(); }
 #endif

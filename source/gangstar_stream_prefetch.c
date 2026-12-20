@@ -2,6 +2,7 @@
 #ifdef GANGSTAR_STREAM_PREFETCH
 #include "gangstar_texture_lod.h"
 #include "gangstar_district_manifest.h"
+#include "gangstar_stream_queue.h"
 #include "utils/logger.h"
 #include <pthread.h>
 #include <psp2/kernel/processmgr.h>
@@ -11,20 +12,22 @@
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
 static int worker_started,worker_failed;
-static struct {unsigned offset,size;uint64_t began;int state;char name[192];} job;
+static RioStreamJob jobs[RIO_STREAM_JOBS];
 // Only copied immutable asset metadata crosses threads. Native texture/material
 // objects are never retained or accessed by the worker.
 static void *worker(void *unused) {
  (void)unused;sceKernelChangeThreadPriority(0,191);
  for(;;) {
   pthread_mutex_lock(&lock);
-  while(job.state!=1)pthread_cond_wait(&changed,&lock);
-  unsigned offset=job.offset,size=job.size;char name[192];memcpy(name,job.name,sizeof(name));
+  int slot;
+  while((slot=rio_stream_take(jobs))<0)pthread_cond_wait(&changed,&lock);
+  unsigned offset=jobs[slot].offset,size=jobs[slot].size;char name[RIO_STREAM_NAME];memcpy(name,jobs[slot].name,sizeof(name));
   pthread_mutex_unlock(&lock);
   uint64_t began=sceKernelGetProcessTimeWide();
   int retained=gangstar_texture_source_prepare(offset,size,name);
   uint64_t elapsed=sceKernelGetProcessTimeWide()-began;
-  pthread_mutex_lock(&lock);job.state=retained?2:3;pthread_mutex_unlock(&lock);
+  // The slot still holds this job: only the frame thread frees DONE/FAILED jobs.
+  pthread_mutex_lock(&lock);jobs[slot].state=retained?RIO_STREAM_DONE:RIO_STREAM_FAILED;pthread_mutex_unlock(&lock);
   l_info("RIO_STREAM_PREPARE offset=%u retained=%d elapsed_us=%llu",offset,retained,(unsigned long long)elapsed);
  }
  return NULL;
@@ -57,19 +60,13 @@ int gangstar_stream_defer_name(const char *name) {
   if(pthread_create(&thread,NULL,worker,NULL)){worker_failed=1;pthread_mutex_unlock(&lock);return 0;}
   pthread_detach(thread);worker_started=1;
  }
- if(job.state==1) {
-  int defer=job.offset==offset && job.size==size && now-job.began<1500000u;
-  pthread_mutex_unlock(&lock);return defer;
- }
- // A completed/failed job gets exactly one native attempt, even if its cache
- // entry was reclaimed before the next frame. Never loop on failed admission.
- if(job.state && job.offset==offset && job.size==size) {
-  pthread_mutex_unlock(&lock);return 0;
- }
- job.offset=offset;job.size=size;job.began=now;job.state=1;
- memcpy(job.name,base,strlen(base)+1);
- pthread_cond_signal(&changed);pthread_mutex_unlock(&lock);
- l_info("RIO_STREAM_DEFER offset=%u bytes=%u",offset,size);
- return 1;
+ // Several lightmaps at once (a district crossing) each wait for the worker in
+ // turn; a completed/failed job gets exactly one native attempt.
+ rio_stream_expire(jobs,now);
+ int queued=0,defer=rio_stream_request(jobs,offset,size,base,now,&queued);
+ if(queued)pthread_cond_signal(&changed);
+ pthread_mutex_unlock(&lock);
+ if(queued)l_info("RIO_STREAM_DEFER offset=%u bytes=%u",offset,size);
+ return defer;
 }
 #endif

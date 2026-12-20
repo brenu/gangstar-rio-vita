@@ -551,6 +551,9 @@ void so_patch(void) {
 #ifdef GANGSTAR_NEON_VERTEX_XFORM
     gangstar_vertex_xform_install();
 #endif
+#ifdef GANGSTAR_NEON_MORPH
+    { void gangstar_morph_neon_install(void); gangstar_morph_neon_install(); }
+#endif
 #ifdef GANGSTAR_DIRECT_ATOMICS
     gangstar_atomics_install();
 #endif
@@ -572,6 +575,9 @@ void so_patch(void) {
 	gangstar_trace_audio_init();
 #ifdef GANGSTAR_SKIP_TRACKING_SAVE
 	gangstar_tracking_save_guard();
+#endif
+#ifndef GANGSTAR_RELEASE_BUILD
+    { void gangstar_script_census_install(void); gangstar_script_census_install(); }
 #endif
 	gangstar_native_startup_install();
 	// Must run last: it only hooks functions whose prologue is still original.

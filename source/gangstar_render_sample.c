@@ -100,10 +100,24 @@ void gangstar_render_end(unsigned kind,uint64_t began){(void)kind;(void)began;}
 uint64_t gangstar_render_stage_clock(void){return 0;}
 void gangstar_render_stage_end(unsigned stage,uint64_t began){(void)stage;(void)began;}
 extern void vglGetRejectedDrawSetupStats(unsigned *) __attribute__((weak));
+#if defined(GANGSTAR_SELECTIVE_VERTEX_COPY) && !defined(GANGSTAR_RELEASE_BUILD)
+extern void vglGetSelectiveVertexStats(unsigned *,unsigned *,uint64_t *) __attribute__((weak));
+#endif
 void gangstar_render_report(void) {
  if(vglGetRejectedDrawSetupStats) {
   unsigned rejected;vglGetRejectedDrawSetupStats(&rejected);
   if(rejected)l_warn("RIO_DRAW_SETUP rejected=%u",rejected);
  }
+#if defined(GANGSTAR_SELECTIVE_VERTEX_COPY) && !defined(GANGSTAR_RELEASE_BUILD)
+ // Per-draw vertex copy volume and where the copied buffers came from.
+ gangstar_vertex_scratch_report();
+ if(vglGetSelectiveVertexStats) {
+  unsigned copied,direct;uint64_t bytes;vglGetSelectiveVertexStats(&copied,&direct,&bytes);
+  l_info("RIO_SELECTIVE_VERTEX copied_draws=%u direct_draws=%u copied_bytes=%llu",copied,direct,(unsigned long long)bytes);
+ }
+#endif
+#ifndef GANGSTAR_RELEASE_BUILD
+ {extern void gangstar_morph_neon_report(void) __attribute__((weak));if(gangstar_morph_neon_report)gangstar_morph_neon_report();}
+#endif
 }
 #endif

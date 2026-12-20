@@ -18,5 +18,10 @@ static inline float32x2_t vget_low_f32(float32x4_t v) { return (float32x2_t){v[0
 static inline float32x2_t vget_high_f32(float32x4_t v) { return (float32x2_t){v[2], v[3]}; }
 #define vmulq_lane_f32(a, v, lane) vmulq_n_f32((a), (v)[(lane)])
 #define vmlaq_lane_f32(acc, a, v, lane) vmlaq_n_f32((acc), (a), (v)[(lane)])
+static inline float32x2_t vld1_f32(const float *p) { float32x2_t v; memcpy(&v, p, sizeof(v)); return v; }
+static inline float32x2_t vld1_dup_f32(const float *p) { float s; memcpy(&s, p, sizeof(s)); return (float32x2_t){s, s}; }
+static inline float32x4_t vcombine_f32(float32x2_t low, float32x2_t high) { return (float32x4_t){low[0], low[1], high[0], high[1]}; }
+static inline void vst1_f32(float *p, float32x2_t v) { memcpy(p, &v, sizeof(v)); }
+#define vst1q_lane_f32(p, vector, lane) ({ float _s = (vector)[(lane)]; memcpy((p), &_s, sizeof(_s)); })
 #define vsetq_lane_f32(value, vector, lane) ({ float32x4_t _v = (vector); _v[(lane)] = (value); _v; })
 #endif

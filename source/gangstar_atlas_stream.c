@@ -112,6 +112,29 @@ static int ensure_worker(void) {
     pthread_detach(thread); worker_state = 1; return 1;
 }
 
+// Headers already read (frame thread only): a reopened entry then costs one
+// storage read instead of two. The archives are immutable, so they never go stale.
+#define RIO_HEADER_SLOTS 256u
+static struct { int archive; uint32_t offset, size; unsigned char bytes[128]; int used; } header_cache[RIO_HEADER_SLOTS];
+static unsigned header_hits, header_reads;
+static int read_header(int fd, int archive, uint32_t offset, uint32_t size, unsigned char header[128]) {
+    unsigned slot = (offset >> 4) % RIO_HEADER_SLOTS;
+    if (header_cache[slot].used && header_cache[slot].archive == archive && header_cache[slot].offset == offset &&
+        header_cache[slot].size == size) {
+        memcpy(header, header_cache[slot].bytes, 128); ++header_hits; return 1;
+    }
+    if (!read_exact(fd, header, 128, offset)) return 0;
+    ++header_reads;
+    header_cache[slot].archive = archive; header_cache[slot].offset = offset; header_cache[slot].size = size;
+    memcpy(header_cache[slot].bytes, header, 128); header_cache[slot].used = 1;
+    return 1;
+}
+
+#ifndef __vita__
+// Host tests rewrite their archive file; the real archives never change.
+void gangstar_atlas_stream_test_reset_headers(void) { memset(header_cache, 0, sizeof(header_cache)); }
+#endif
+
 // Frame thread, from the OBB entry-open hook. Returns an owned placeholder DDS
 // (header + the entry's own mips up to placeholder_edge) or NULL for the normal
 // path. target_edge 0 swaps in the full entry; otherwise its chain up to that edge.
@@ -128,7 +151,7 @@ void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, un
 
     unsigned char header[128]; RioTextureLod plan, target; unsigned char *placeholder = NULL;
     int fd = archive_fd(frame_fds, archive);
-    int ok = fd >= 0 && ensure_worker() && read_exact(fd, header, sizeof(header), offset) &&
+    int ok = fd >= 0 && ensure_worker() && read_header(fd, archive, offset, size, header) &&
         rio_lod_plan_edge(header, size, &plan, placeholder_edge);
     // The swap target: the reduced chain when it differs from the entry, else the whole entry.
     int full = !(ok && target_edge && rio_lod_plan_edge(header, size, &target, target_edge));
@@ -273,11 +296,12 @@ void gangstar_atlas_stream_report(void) {
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) parked_now += table.jobs[i].state == RIO_ATLAS_PARKED;
     l_info("RIO_ATLAS_STREAM opened=%u claimed=%u late_claims=%u swapped=%u cancelled=%u parked=%u expired=%u "
         "failed=%u busy=%u ineligible=%u unmatched_256=%u pending=%u parked_now=%u claim_wait_max_us=%llu "
-        "placeholder_us=%llu worker_reads=%u worker_us=%llu swap_us=%llu",
+        "placeholder_us=%llu worker_reads=%u worker_us=%llu swap_us=%llu header_hits=%u header_reads=%u",
         table.opened, table.claimed, table.late_claims, table.swapped, table.cancelled, table.parked, table.expired,
         table.failed, table.busy, table.ineligible, table.unmatched, pending, parked_now,
         (unsigned long long)table.claim_wait_max_us, (unsigned long long)placeholder_us, worker_reads,
-        (unsigned long long)worker_us, (unsigned long long)swap_us);
+        (unsigned long long)worker_us, (unsigned long long)swap_us, header_hits, header_reads);
+    header_hits = header_reads = 0;
     table.opened = table.claimed = table.swapped = table.cancelled = table.expired = table.failed = 0;
     table.busy = table.ineligible = table.parked = table.late_claims = table.unmatched = worker_reads = 0;
     table.claim_wait_max_us = 0; placeholder_us = worker_us = swap_us = 0;

@@ -22,6 +22,19 @@ unsigned gangstar_vertex_scratch_generation(void) {return atomic_load_explicit(&
 int gangstar_wait_is_main(void);
 // Native temporary heap volume: sizing for a frame-lifetime GPU ring.
 static struct {uint64_t bytes;unsigned calls,main_calls,outside;size_t live,peak_live,frame,peak_frame;} heap_stats;
+/* Where vitaGL's per-draw vertex copies come from, by the rule that made
+ * them: 1 = small client draw (64 KB or less, any memory), 2 = temporary heap
+ * or stack data. Counted on the draw thread; cheap enough to leave on. */
+static struct {unsigned spans;uint64_t bytes;} copy_rules[3];
+void gangstar_vertex_snapshot_attribute(uintptr_t begin,uintptr_t end,unsigned rule) {
+ if(rule>2)rule=0;
+ pthread_mutex_lock(&lock);++copy_rules[rule].spans;copy_rules[rule].bytes+=end-begin;pthread_mutex_unlock(&lock);
+}
+static void copy_rule_report(void) {
+ pthread_mutex_lock(&lock);typeof(copy_rules) r;memcpy(r,copy_rules,sizeof(r));memset(copy_rules,0,sizeof(copy_rules));pthread_mutex_unlock(&lock);
+ l_info("RIO_COPY_RULE small_spans=%u small_bytes=%llu preserve_spans=%u preserve_bytes=%llu unknown_spans=%u unknown_bytes=%llu",
+  r[1].spans,(unsigned long long)r[1].bytes,r[2].spans,(unsigned long long)r[2].bytes,r[0].spans,(unsigned long long)r[0].bytes);
+}
 #endif
 static uintptr_t (*original_alloc)(uintptr_t,int);
 static void (*original_release)(uintptr_t,uintptr_t);
@@ -105,6 +118,7 @@ void gangstar_vertex_scratch_report(void) {
   l_info("RIO_SNAPSHOT_DUP spans=%llu repeated_bytes=%llu repeated_unchanged_bytes=%llu",
    (unsigned long long)spans,(unsigned long long)same,(unsigned long long)unchanged);
  }
+ copy_rule_report();
 #endif
 }
 #ifndef GANGSTAR_RELEASE_BUILD

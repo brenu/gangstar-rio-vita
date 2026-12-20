@@ -64,10 +64,13 @@ int main(void) {
         assert(data && size==699192 && reads>count && read_bytes-bytes==699192);
         assert(!memcmp(data,plan.header,128));
         for(unsigned j=128;j<size;++j)assert(data[j]==((j+2097152)&255));
-        assert(!memcmp(&before,&source_cache,sizeof(before)));free((void *)data);
-        // A second car read is independent and never displaces fixed preloads.
+        assert(!memcmp(&before,&source_cache,sizeof(before)));
+        // A respawn of the same car is served from the car cache: an owned copy with
+        // the same bytes, no card read, and fixed preloads are never displaced.
+        const unsigned char *first=data;
         count=reads;data=gangstar_texture_lod_get(0,100+4000000*i,2796344,names[i],&size);
-        assert(data && reads>count && !memcmp(&before,&source_cache,sizeof(before)));free((void *)data);
+        assert(data && data!=first && size==699192 && reads==count && !memcmp(data,first,size));
+        assert(!memcmp(&before,&source_cache,sizeof(before)));free((void *)first);free((void *)data);
 #else
         assert(!rio_lod_car_name(names[i]));
         assert(!gangstar_texture_lod_get(0,100+4000000*i,2796344,names[i],&size));
@@ -75,11 +78,12 @@ int main(void) {
 #endif
     }
 #ifdef GANGSTAR_CAR_TEXTURE_LOD
+    assert(car_cache_clear()>0); // the failure path must reach the card
     fail_tail=1;uint32_t size=0;assert(!gangstar_texture_lod_get(0,100,2796344,names[0],&size));fail_tail=0;
     unsigned char saved=header[84];header[84]=0;assert(!rio_lod_plan_named(header,2796344,&plan,names[0]));header[84]=saved;
     rio_lod_put(header+12,1024);rio_lod_put(header+16,1024);rio_lod_put(header+28,11);
     assert(!rio_lod_plan_named(header,699192,&plan,names[0])); // Never reduce it again to 512.
     rio_source_trim(&source_cache,0);
 #endif
-    puts("Car mips: eight exact names, 1024 cap, original ETC bytes, independent readers, unchanged fixed cache, failure fallback and flag-off behavior passed");
+    puts("Car mips: eight exact names, 1024 cap, original ETC bytes, respawn cache hits, unchanged fixed cache, failure fallback and flag-off behavior passed");
 }

@@ -501,7 +501,11 @@ extern unsigned gangstar_vertex_scratch_generation(void) __attribute__((weak));
 static struct {uintptr_t begin,end;unsigned generation;} rio_dup[64];
 static unsigned rio_dup_used,rio_dup_frame;
 static uint64_t rio_dup_same_bytes,rio_dup_unchanged_bytes,rio_dup_spans;
+// Which copy rule made the snapshot in flight: 1 small client draw, 2 temporary heap/stack data.
+static unsigned rio_snapshot_rule;
+extern void gangstar_vertex_snapshot_attribute(uintptr_t,uintptr_t,unsigned) __attribute__((weak));
 static void rio_snapshot_note(uintptr_t begin,uintptr_t end) {
+ if(gangstar_vertex_snapshot_attribute)gangstar_vertex_snapshot_attribute(begin,end,rio_snapshot_rule);
  if(rio_dup_frame!=vgl_framecount){rio_dup_frame=vgl_framecount;rio_dup_used=0;}
  unsigned generation=gangstar_vertex_scratch_generation?gangstar_vertex_scratch_generation():0;
  ++rio_dup_spans;
@@ -1332,6 +1336,9 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
  if(rio_small)rio_nr=0;
  else rio_preserve=rio_needs_vertex_snapshot(p,ptrs,rio_ranges,&rio_nr);
  if(!instanced && (rio_small || rio_preserve)) {
+#ifdef RIO_SNAPSHOT_DIAG
+  rio_snapshot_rule=rio_small?1:2;
+#endif
   if(first<0 || count<=0 || !rio_snapshot_streams(p,attributes,streams,ptrs,(uint32_t)first,(uint32_t)count,rio_ranges,rio_nr))return GL_FALSE;
  } else ++rio_direct_draws;
 #endif
@@ -1646,6 +1653,9 @@ GLboolean _glDrawElements_CustomShadersRangeIMPL(uint16_t *idx_buf, GLsizei coun
   if(rio_small || rio_preserve) {
    if(rio_small)rio_nr=0;
    rio_copy=gangstar_render_stage_clock?gangstar_render_stage_clock():0;
+#ifdef RIO_SNAPSHOT_DIAG
+   rio_snapshot_rule=rio_small?1:2;
+#endif
    if(!rio_snapshot_streams(p,attributes,streams,ptrs,first_vertex,top_idx,rio_ranges,rio_nr))return GL_FALSE;
   } else ++rio_direct_draws;
  } else ++rio_direct_draws;

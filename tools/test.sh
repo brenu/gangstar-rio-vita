@@ -166,6 +166,10 @@ work/tests/gangstar_atlas_stream
 cc -std=c11 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_stream.c -o work/tests/gangstar_atlas_stream_asan
 cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/vitagl/source tools/test_vgl_ram_shader_cache.c -o work/tests/vgl_ram_shader_cache
 cc -std=c11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_height_memo.c -o work/tests/gangstar_height_memo
+cc -std=c11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_stream_queue.c -o work/tests/gangstar_stream_queue
+cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_read_history.c -o work/tests/gangstar_read_history
+work/tests/gangstar_stream_queue
+work/tests/gangstar_read_history
 work/tests/gangstar_height_memo
 work/tests/vgl_ram_shader_cache
 work/tests/gangstar_atlas_stream_asan
@@ -239,6 +243,8 @@ python3 tools/test_gangstar_release.py
 python3 tools/test_gangstar_release_routes.py
 cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_vertex_xform.c -o work/tests/gangstar_vertex_xform -lm
 work/tests/gangstar_vertex_xform
+cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror -I source -I tools/test_mocks tools/test_gangstar_morph_neon.c -o work/tests/gangstar_morph_neon -lm
+work/tests/gangstar_morph_neon
 python3 tools/test_gangstar_atomics.py
 cc -std=gnu11 -O1 -g -fsanitize=address,undefined -pthread -Wall -Wextra -Werror -Wno-unused-function -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq
 work/tests/gangstar_glq

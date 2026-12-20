@@ -353,6 +353,10 @@ option(GANGSTAR_NEON_VERTEX_XFORM "Replace the engine's scalar position-transfor
 if (GANGSTAR_NEON_VERTEX_XFORM)
   add_definitions(-DGANGSTAR_NEON_VERTEX_XFORM)
 endif()
+option(GANGSTAR_NEON_MORPH "Replace the engine's scalar morph-target blend loops (setWeightedVertex, CMorphingMesh::morph) with vectorised ones" ON)
+if (GANGSTAR_NEON_MORPH)
+  add_definitions(-DGANGSTAR_NEON_MORPH)
+endif()
 option(GANGSTAR_NEON_MATRIX "Replace the engine's scalar CMatrix4Base<float>::mult34 with a vectorised version" ON)
 if (GANGSTAR_NEON_MATRIX)
   add_definitions(-DGANGSTAR_NEON_MATRIX)
@@ -443,6 +447,7 @@ set(SOURCES
     source/gangstar_spawn_gc.c
     source/gangstar_matrix.c
     source/gangstar_vertex_xform.c
+    source/gangstar_morph_neon.c
     source/gangstar_atomics.c
     source/gangstar_gl_census.c
     source/gangstar_glq.c
@@ -451,6 +456,7 @@ set(SOURCES
     source/gangstar_gpu_skin_batch.c
     source/gangstar_atlas_stream.c
     source/gangstar_height_memo.c
+    source/gangstar_script_census.c
     source/gangstar_spill_pool.c
     source/gangstar_asset_perf.c
     source/gangstar_wait_perf.c

@@ -1,4 +1,4 @@
-/* Texture reload cache: second-open admission, byte-exact copies, LRU bound,
+/* Texture reload cache: second-open admission, byte-exact copies or shared pinned buffers, LRU bound,
  * slot bound, heap watermark refusal/shrink, eligibility, and the reader
  * handing an owned buffer to the engine on every path. */
 #define _GNU_SOURCE
@@ -60,6 +60,27 @@ static void policy(void) {
     static RioHotCache r;
     for (unsigned i = 0; i < RIO_HOT_SEEN + 1; ++i) assert(!rio_hot_note_open(&r, (RioHotKey){0, i * 8u, 174904}));
     assert(!rio_hot_note_open(&r, (RioHotKey){0, 0, 174904}));             // oldest record overwritten
+    // Pinned entries (read by an engine file) are never evicted.
+    static RioHotCache p;
+    RioHotKey k1 = {0, 10, 174904}, k2 = {0, 20, 174904};
+    assert(rio_hot_store(&p, k1, filled(k1.size, 1), 0) && rio_hot_store(&p, k2, filled(k2.size, 2), 0));
+    void *shared = rio_hot_pin(&p, rio_hot_find(&p, k1));
+    rio_hot_trim(&p, 0, 0);
+    assert(p.count == 1 && rio_hot_find(&p, k1) && !rio_hot_find(&p, k2));
+    int dummy; assert(!rio_hot_unpin(&p, &dummy));                       // not ours
+    assert(rio_hot_unpin(&p, shared) && !p.pinned && p.count == 1);      // unchanged: kept
+    // A buffer the engine modified is dropped when released.
+    shared = rio_hot_pin(&p, rio_hot_find(&p, k1)); ((unsigned char *)shared)[5] ^= 0x55;
+    assert(rio_hot_unpin(&p, shared) && !p.count && p.modified == 1);
+    // Slots full of pinned entries: the store is refused, nothing is freed.
+    for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i) {
+        RioHotKey k = {0, 9000000u + i * 70000u, RIO_HOT_MIN_BYTES};
+        assert(rio_hot_store(&p, k, filled(k.size, 4), 0)); rio_hot_pin(&p, rio_hot_find(&p, k));
+    }
+    void *extra = filled(RIO_HOT_MIN_BYTES, 5);
+    assert(!rio_hot_store(&p, (RioHotKey){1, 1, RIO_HOT_MIN_BYTES}, extra, 0)); free(extra);
+    for (unsigned i = 0; i < RIO_HOT_SLOTS; ++i) assert(rio_hot_unpin(&p, p.entries[i].data));
+    rio_hot_trim(&p, 0, 0); assert(!p.count && !p.pinned);
 }
 
 /* ---- reader against a fake archive ----------------------------------- */
@@ -112,7 +133,53 @@ static void reader(void) {
     int before = reads;
     assert(!gangstar_texture_hot_get(0, at, size) && reads == before);   // previously cached entry released
 }
+/* ---- shared hits through the engine's deleter ---------------------------- */
+void *gangstar_texture_hot_peek(int archive, uint64_t offset, uint32_t size);
+void gangstar_texture_hot_dispose(void *control);
+void gangstar_texture_hot_share(void (*original_dispose)(void *));
+void gangstar_texture_hot_unuse(void *data);
+size_t gangstar_texture_hot_relieve(size_t bytes);
+static unsigned original_disposes;
+typedef struct { void *vtable; int use, weak; void *px; } Counted;   // sp_counted_impl_p<char>
+static void original_dispose(void *control) { ++original_disposes; free(((Counted *)control)->px); }
+static void dispose(void *data) {
+    Counted control = {NULL, 0, 0, data};
+    gangstar_texture_hot_dispose(&control);
+}
+static void sharing(void) {
+    const uint32_t size = 174904; const uint64_t at = 600007;
+    fake_heap = 100u << 20;
+    gangstar_texture_hot_share(original_dispose);
+    assert(!gangstar_texture_hot_get(0, at, size));                   // first open
+    int before = reads;
+    unsigned char *one = gangstar_texture_hot_get(0, at, size);       // admitted: the cached buffer itself
+    assert(one && reads > before && !memcmp(one, archive_bytes + at, size));
+    before = reads;
+    unsigned char *two = gangstar_texture_hot_get(0, at, size);       // hit: same buffer, no copy, no I/O
+    unsigned char *three = gangstar_texture_hot_peek(0, at, size);
+    assert(two == one && three == one && reads == before);
+    // Memory pressure cannot free a buffer engine files still read.
+    assert(!gangstar_texture_hot_relieve(64u << 20) && !memcmp(one, archive_bytes + at, size));   // only entry is pinned
+    dispose(one); dispose(two); assert(!original_disposes);           // our buffer: unpinned, not freed
+    gangstar_texture_hot_unuse(three);                                // a memory file that failed
+    before = reads;
+    unsigned char *again = gangstar_texture_hot_get(0, at, size);
+    assert(again == one && reads == before && !memcmp(again, archive_bytes + at, size));
+    dispose(again);
+    // Unrelated char buffers keep the original deleter.
+    dispose(malloc(16)); assert(original_disposes == 1);
+    // A modified buffer is dropped on release; the next open reads the archive again.
+    unsigned char *mod = gangstar_texture_hot_get(0, at, size); mod[size - 1] ^= 1; dispose(mod);   // a sampled byte
+    assert(original_disposes == 1);
+    before = reads;
+    unsigned char *fresh = gangstar_texture_hot_get(0, at, size);
+    assert(fresh && reads > before && !memcmp(fresh, archive_bytes + at, size));
+    dispose(fresh);
+    // Unpinned now: relief frees everything.
+    gangstar_texture_hot_relieve(64u << 20);
+    before = reads; assert(!gangstar_texture_hot_peek(0, at, size) && reads == before);
+}
 int main(void) {
-    policy(); reader();
-    puts("Texture reload cache: second-open admission, exact copies, LRU/slot/byte bounds, heap watermark and native fallbacks passed");
+    policy(); reader(); sharing();
+    puts("Texture reload cache: second-open admission, exact copies, shared pinned hits through the engine deleter (unpin, pressure, modified-drop, foreign buffers), LRU/slot/byte bounds, heap watermark and native fallbacks passed");
 }
