@@ -233,7 +233,11 @@ static void task_read_trace(unsigned probe,const char *name,uint64_t elapsed) {
 // A permanent trampoline keeps the original callable even on other threads;
 // never temporarily restore the function's entry instructions around a call.
 static void stream_residency_snapshot(uintptr_t manager);
-static void resource_load_trace(const char *name, uint64_t elapsed);
+#ifdef GANGSTAR_RELEASE_BUILD
+#define resource_load_trace(kind, name, elapsed) ((void)0)   // diagnostic only
+#else
+static void resource_load_trace(const char *kind, const char *name, uint64_t elapsed);
+#endif
 #define PROBE(N) \
 static __attribute__((noinline)) uintptr_t probe_##N(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) { \
     uint64_t audio_began = (N>=9 && N<=12 && rio_audio_scope_active()) ? rio_diagnostic_clock() : 0; \
@@ -244,7 +248,8 @@ static __attribute__((noinline)) uintptr_t probe_##N(uintptr_t a, uintptr_t b, u
     uint64_t elapsed = gangstar_wait_end(RIO_WAIT_NATIVE, began, (uintptr_t)__builtin_return_address(0), \
         a, 0, (int)result, probes[N].label); \
     task_read_trace(N,(const char *)c,elapsed); \
-    if (N==24) resource_load_trace((const char *)b,elapsed); \
+    if (N==24) resource_load_trace("model",(const char *)b,elapsed); \
+    if (N>=9 && N<=11) resource_load_trace("sound",(const char *)b,elapsed); \
     if (audio_began) rio_audio_phase(RIO_AUDIO_FILE+N-9,rio_diagnostic_clock()-audio_began); \
     if (began) { probes[N].us += elapsed; ++probes[N].calls; } \
     return result; \
@@ -556,15 +561,15 @@ static unsigned reuse_frame; // frame number, defined with the reuse history bel
 // Diagnostic: collada resource files (models, animations) the frame thread
 // loads synchronously. Slow frames at the end of a favela drive spent 40-90 ms
 // in CResFile::CResFile under Script::update with no file name in the log.
-static void resource_load_trace(const char *name, uint64_t elapsed) {
+static void resource_load_trace(const char *kind, const char *name, uint64_t elapsed) {
 #ifndef GANGSTAR_RELEASE_BUILD
     static unsigned logged;
     if (elapsed < 3000 || logged >= 400 || reuse_frame < 300 || !gangstar_wait_is_main()) return;
     ++logged;
-    l_info("RIO_RES_LOAD frame=%u elapsed_us=%llu name=%.120s", reuse_frame, (unsigned long long)elapsed,
+    l_info("RIO_RES_LOAD frame=%u kind=%s elapsed_us=%llu name=%.120s", reuse_frame, kind, (unsigned long long)elapsed,
         name && strnlen(name, 256) < 256 ? name : "?");
 #else
-    (void)name; (void)elapsed;
+    (void)kind; (void)name; (void)elapsed;
 #endif
 }
 static struct { char name[96]; unsigned size, opens; } big_opens[128];

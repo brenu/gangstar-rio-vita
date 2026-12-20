@@ -560,6 +560,12 @@ void so_patch(void) {
 #ifdef GANGSTAR_REPEAT_CENSUS
     { void gangstar_repeat_census_install(void); gangstar_repeat_census_install(); }
 #endif
+#ifndef GANGSTAR_RELEASE_BUILD
+    { void gangstar_script_trace_install(void); gangstar_script_trace_install(); }
+#endif
+#ifdef GANGSTAR_SCRIPT_PACING
+    { void gangstar_script_pace_install(void); gangstar_script_pace_install(); }
+#endif
 #if defined(GANGSTAR_GPU_SKINNING) && !defined(GANGSTAR_REPEAT_CENSUS)
     // The census already wraps overrideVertexStreams and applies the same guard.
     { void gangstar_gpu_skin_batch_install(void); gangstar_gpu_skin_batch_install(); }

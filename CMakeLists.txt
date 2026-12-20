@@ -323,6 +323,10 @@ option(GANGSTAR_RELEASE_PERF_LOG "Release builds log one FPS line every 5 second
 if (GANGSTAR_RELEASE_PERF_LOG)
   add_definitions(-DGANGSTAR_RELEASE_PERF_LOG)
 endif()
+option(GANGSTAR_SCRIPT_PACING "Hold script commands to the next frame once scripts used 10 ms in a frame (spreads mission spawn bursts)" OFF)
+if (GANGSTAR_SCRIPT_PACING)
+  add_definitions(-DGANGSTAR_SCRIPT_PACING)
+endif()
 option(GANGSTAR_HEIGHT_MEMO "Reuse identical PhysicAttributes::SetHeightAttributes results for unchanged slots" OFF)
 if (GANGSTAR_HEIGHT_MEMO)
   add_definitions(-DGANGSTAR_HEIGHT_MEMO)
@@ -456,6 +460,8 @@ set(SOURCES
     source/gangstar_gl_census.c
     source/gangstar_glq.c
     source/gangstar_repeat_census.c
+    source/gangstar_script_trace.c
+    source/gangstar_script_pace.c
     source/gangstar_gpu_skin.c
     source/gangstar_gpu_skin_batch.c
     source/gangstar_atlas_stream.c

@@ -165,6 +165,8 @@ cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I tools/test_mocks -I sourc
 work/tests/gangstar_atlas_stream
 cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_tiny.c -o work/tests/gangstar_atlas_tiny
 work/tests/gangstar_atlas_tiny
+cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_script_pace.c -o work/tests/gangstar_script_pace
+work/tests/gangstar_script_pace
 cc -std=c11 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_stream.c -o work/tests/gangstar_atlas_stream_asan
 cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/vitagl/source tools/test_vgl_ram_shader_cache.c -o work/tests/vgl_ram_shader_cache
 cc -std=c11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_height_memo.c -o work/tests/gangstar_height_memo
