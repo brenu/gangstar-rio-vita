@@ -166,6 +166,10 @@ work/tests/gangstar_atlas_stream
 cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_tiny.c -o work/tests/gangstar_atlas_tiny
 work/tests/gangstar_atlas_tiny
 cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_script_pace.c -o work/tests/gangstar_script_pace
+cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_static_query.c -o work/tests/gangstar_static_query
+work/tests/gangstar_static_query
+cc -std=gnu11 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_memcpy.c -o work/tests/gangstar_memcpy
+work/tests/gangstar_memcpy
 work/tests/gangstar_script_pace
 cc -std=c11 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_stream.c -o work/tests/gangstar_atlas_stream_asan
 cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/vitagl/source tools/test_vgl_ram_shader_cache.c -o work/tests/vgl_ram_shader_cache

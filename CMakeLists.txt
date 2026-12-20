@@ -323,6 +323,14 @@ option(GANGSTAR_RELEASE_PERF_LOG "Release builds log one FPS line every 5 second
 if (GANGSTAR_RELEASE_PERF_LOG)
   add_definitions(-DGANGSTAR_RELEASE_PERF_LOG)
 endif()
+option(GANGSTAR_STATIC_QUERY_MEMO "Reuse static collision KD-tree queries while an object stays inside a slightly enlarged box" OFF)
+if (GANGSTAR_STATIC_QUERY_MEMO)
+  add_definitions(-DGANGSTAR_STATIC_QUERY_MEMO)
+endif()
+option(GANGSTAR_FAST_SMALL_MEMCPY "Copy 128 bytes or less inline instead of through sceClibMemcpy for the game library's memcpy" OFF)
+if (GANGSTAR_FAST_SMALL_MEMCPY)
+  add_definitions(-DGANGSTAR_FAST_SMALL_MEMCPY)
+endif()
 option(GANGSTAR_SCRIPT_PACING "Hold script commands to the next frame once scripts used 10 ms in a frame (spreads mission spawn bursts)" OFF)
 if (GANGSTAR_SCRIPT_PACING)
   add_definitions(-DGANGSTAR_SCRIPT_PACING)
@@ -462,6 +470,8 @@ set(SOURCES
     source/gangstar_repeat_census.c
     source/gangstar_script_trace.c
     source/gangstar_script_pace.c
+    source/gangstar_static_query.c
+    source/gangstar_memcpy.c
     source/gangstar_gpu_skin.c
     source/gangstar_gpu_skin_batch.c
     source/gangstar_atlas_stream.c

@@ -25,6 +25,15 @@
 #include "gangstar_memory_relief.h"
 #include "gangstar_lightmap_pool.h"
 #include "gangstar_spawn_gc.h"
+#ifdef GANGSTAR_FAST_SMALL_MEMCPY
+void *gangstar_memcpy(void *, const void *, size_t);
+void gangstar_aeabi_memcpy(void *, const void *, size_t);
+#define RIO_MEMCPY gangstar_memcpy
+#define RIO_AEABI_MEMCPY gangstar_aeabi_memcpy
+#else
+#define RIO_MEMCPY sceClibMemcpy
+#define RIO_AEABI_MEMCPY sceClibMemcpy
+#endif
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdlib.h>
@@ -785,9 +794,9 @@ so_default_dynlib default_dynlib[] = {
         { "__aeabi_memclr", (uintptr_t)&__aeabi_memclr },
         { "__aeabi_memclr4", (uintptr_t)&__aeabi_memclr },
         { "__aeabi_memclr8", (uintptr_t)&__aeabi_memclr },
-        { "__aeabi_memcpy", (uintptr_t)&sceClibMemcpy },
-        { "__aeabi_memcpy4", (uintptr_t)&sceClibMemcpy },
-        { "__aeabi_memcpy8", (uintptr_t)&sceClibMemcpy },
+        { "__aeabi_memcpy", (uintptr_t)&RIO_AEABI_MEMCPY },
+        { "__aeabi_memcpy4", (uintptr_t)&RIO_AEABI_MEMCPY },
+        { "__aeabi_memcpy8", (uintptr_t)&RIO_AEABI_MEMCPY },
         { "__aeabi_memmove", (uintptr_t)&__aeabi_memmove },
         { "__aeabi_memmove4", (uintptr_t)&__aeabi_memmove },
         { "__aeabi_memmove8", (uintptr_t)&__aeabi_memmove },
@@ -985,7 +994,7 @@ so_default_dynlib default_dynlib[] = {
         { "malloc", (uintptr_t)&gangstar_malloc },
         { "memalign", (uintptr_t)&memalign },
         { "memcmp", (uintptr_t)&memcmp },
-        { "memcpy", (uintptr_t)&sceClibMemcpy },
+        { "memcpy", (uintptr_t)&RIO_MEMCPY },
         { "memmem", (uintptr_t)&memmem },
         { "memmove", (uintptr_t)&memmove },
         { "memset", (uintptr_t)&memset },

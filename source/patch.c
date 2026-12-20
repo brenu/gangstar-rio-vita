@@ -531,6 +531,29 @@ static void gangstar_spawn_gc_guard(void) {
     l_info("Gangstar: spawn garbage collector guarded");
 }
 
+// ScriptCommands::ActorWaitGetIn::update calls Script::findObject on its
+// vehicle name every frame and then discards the result (r0 is overwritten on
+// every path). For ordinary names that is a linear by-name scan of every object
+// list and spawn zone, about 3 ms a frame while a mission waits for the player
+// to get in. All findObject branches are getters, so the call is replaced by a nop.
+static void gangstar_wait_get_in_guard(void) {
+    uintptr_t update = so_symbol(&so_mod, "_ZN14ScriptCommands14ActorWaitGetIn6updateEi");
+    uintptr_t find = so_symbol(&so_mod, "_ZNK6Script10findObjectERKSbIcSt11char_traitsIcE13GameAllocatorIcEE");
+    static const uint32_t expected[] = {0xe92d41f0, 0xe5903004, 0xe1a04000, 0xe2801014,
+                                        0xe1a00003, 0xe5935018, 0, 0xe5d43018};
+    uint32_t want[8];
+    memcpy(want, expected, sizeof(want));
+    if (update && find) want[6] = 0xeb000000u | ((uint32_t)(((intptr_t)find - (intptr_t)(update + 24) - 8) / 4) & 0x00ffffffu);
+    if (!update || !find || memcmp((void *)update, want, sizeof(want))) {
+        l_warn("Gangstar: ActorWaitGetIn layout not recognised; left unchanged");
+        return;
+    }
+    static const uint32_t nop = 0xe1a00000;
+    kuKernelCpuUnrestrictedMemcpy((void *)(update + 24), &nop, sizeof(nop));
+    kuKernelFlushCaches((void *)(update + 24), sizeof(nop));
+    l_info("Gangstar: ActorWaitGetIn per-frame name lookup removed");
+}
+
 void so_patch(void) {
 	so_patch_module(&so_mod);
 	uintptr_t console = so_symbol(&so_mod, "_ZN3glf7Console8PrintRawEPKc");
@@ -544,6 +567,10 @@ void so_patch(void) {
     gangstar_fps_camera_guard();
     gangstar_review_popup_guard();
     gangstar_spawn_gc_guard();
+    gangstar_wait_get_in_guard();
+#if defined(GANGSTAR_FAST_SMALL_MEMCPY) && !defined(GANGSTAR_RELEASE_BUILD)
+    { void gangstar_memcpy_bench(void); gangstar_memcpy_bench(); }
+#endif
     gangstar_debug_console_guard();
 #ifdef GANGSTAR_NEON_MATRIX
     gangstar_matrix_guard();
@@ -562,6 +589,10 @@ void so_patch(void) {
 #endif
 #ifndef GANGSTAR_RELEASE_BUILD
     { void gangstar_script_trace_install(void); gangstar_script_trace_install(); }
+#endif
+#if defined(GANGSTAR_STATIC_QUERY_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
+    // The census wraps the same function.
+    { void gangstar_static_query_install(void); gangstar_static_query_install(); }
 #endif
 #ifdef GANGSTAR_SCRIPT_PACING
     { void gangstar_script_pace_install(void); gangstar_script_pace_install(); }
