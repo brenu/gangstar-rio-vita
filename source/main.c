@@ -379,6 +379,9 @@ static int gangstar_main(void) {
 #ifdef GANGSTAR_FAST_SMALL_MEMCPY
             { void gangstar_memcpy_report(void); gangstar_memcpy_report(); }
 #endif
+#ifdef GANGSTAR_FIND_RANDOM_THROTTLE
+            { void gangstar_find_random_report(void); gangstar_find_random_report(); }
+#endif
             // CPU the game thread actually ran per frame. Near work_us means
             // CPU-bound; well below it means it waited (GPU, locks, I/O).
             SceKernelThreadInfo cpu_info = {.size = sizeof(cpu_info)};
@@ -461,6 +464,7 @@ static int gangstar_main(void) {
             { void gangstar_open_path_report(void); gangstar_open_path_report(); }
 #ifndef GANGSTAR_RELEASE_BUILD
             { void gangstar_script_census_report(void); gangstar_script_census_report(); }
+            { void gangstar_material_census_report(void); gangstar_material_census_report(); }
 #endif
 #if defined(GANGSTAR_HEIGHT_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
             { void gangstar_height_memo_report(void); gangstar_height_memo_report(); }

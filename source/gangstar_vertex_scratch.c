@@ -26,9 +26,91 @@ static struct {uint64_t bytes;unsigned calls,main_calls,outside;size_t live,peak
  * them: 1 = small client draw (64 KB or less, any memory), 2 = temporary heap
  * or stack data. Counted on the draw thread; cheap enough to leave on. */
 static struct {unsigned spans;uint64_t bytes;} copy_rules[3];
+/* Snapshot bytes by the material of the last IVideoDriver::setMaterial
+ * (set by the native startup probe), to find which meshes the copied client
+ * vertex data belongs to. Draw thread only; the name is the material's shared
+ * string (material +28, characters from +4). */
+uintptr_t gangstar_draw_material;
+static struct {uintptr_t material;uint32_t renderer;unsigned spans;uint64_t bytes;char name[40];} copy_materials[256];
+static unsigned copy_material_other_spans;static uint64_t copy_material_other_bytes;
+static void copy_material_note(uintptr_t bytes) {
+ uintptr_t m=gangstar_draw_material;
+ for(unsigned i=0;i<256;++i) {
+  if(copy_materials[i].material==(m?m:1)){++copy_materials[i].spans;copy_materials[i].bytes+=bytes;return;}
+  if(!copy_materials[i].material) {
+   // New entry: the material is in use right now, so its name can be read.
+   char *name=copy_materials[i].name;name[0]=0;copy_materials[i].renderer=0;
+   if(m) {
+    uintptr_t shared=*(const uintptr_t *)(m+28);copy_materials[i].renderer=*(const uint32_t *)(m+4);
+    if(shared){const char *t=(const char *)(shared+4);unsigned k=0;while(k<sizeof(copy_materials[i].name)-1 && t[k]>=32 && t[k]<127){name[k]=t[k];++k;}name[k]=0;}
+   }
+   copy_materials[i].material=m?m:1;copy_materials[i].spans=1;copy_materials[i].bytes=bytes;return;
+  }
+ }
+ ++copy_material_other_spans;copy_material_other_bytes+=bytes;
+}
+static void copy_material_report(void) {
+ static typeof(copy_materials) c;// 16 KB: not on the reporting thread's stack
+ pthread_mutex_lock(&lock);memcpy(c,copy_materials,sizeof(c));memset(copy_materials,0,sizeof(copy_materials));
+ unsigned os=copy_material_other_spans;uint64_t ob=copy_material_other_bytes;copy_material_other_spans=0;copy_material_other_bytes=0;
+ pthread_mutex_unlock(&lock);
+ for(unsigned shown=0;shown<10;++shown) {
+  unsigned best=256;
+  for(unsigned i=0;i<256;++i)if(c[i].material && (best==256 || c[i].bytes>c[best].bytes))best=i;
+  if(best==256)break;
+  if(c[best].material>1)
+   l_info("RIO_COPY_MATERIAL material=%p renderer=0x%08x spans=%u bytes=%llu name=%s",(void *)c[best].material,(unsigned)c[best].renderer,
+    c[best].spans,(unsigned long long)c[best].bytes,c[best].name[0]?c[best].name:"?");
+  else l_info("RIO_COPY_MATERIAL material=none spans=%u bytes=%llu",c[best].spans,(unsigned long long)c[best].bytes);
+  c[best].material=0;
+ }
+ if(os)l_info("RIO_COPY_MATERIAL other_spans=%u other_bytes=%llu",os,(unsigned long long)ob);
+}
+/* Large temporary allocations (32 KB or more) and the game return addresses
+ * found on the stack when they were made, so a copied temporary-heap span can
+ * be traced to the code that built it. Under the lock. */
+#define RIO_BIG_ALLOCS 32
+#define RIO_BIG_CHAIN 6
+static struct {uintptr_t begin,end;uint32_t chain[RIO_BIG_CHAIN];} big_allocs[RIO_BIG_ALLOCS];
+static unsigned big_alloc_next;
+static struct {uint32_t chain[RIO_BIG_CHAIN];unsigned spans;uint64_t bytes;char name[24];} big_sites[16];
+static int game_return(uint32_t v) {
+ if(v&3 || v<so_mod.text_base+8 || v>=so_mod.text_base+so_mod.text_size)return 0;
+ uint32_t prev=*(const uint32_t *)(v-4);
+ return ((prev>>24)&0xf)==0xb || (prev&0x0ffffff0)==0x012fff30 || *(const uint32_t *)(v-8)==0xe1a0e00f;
+}
+static void big_alloc_note(uintptr_t result,size_t bytes,uint32_t lr,const uint32_t *sp) {
+ typeof(big_allocs[0]) *a=&big_allocs[big_alloc_next];big_alloc_next=(big_alloc_next+1)%RIO_BIG_ALLOCS;
+ a->begin=result;a->end=result+bytes;memset(a->chain,0,sizeof(a->chain));
+ unsigned n=0;a->chain[n++]=lr;
+ for(unsigned i=0;i<128 && n<RIO_BIG_CHAIN;++i)if(game_return(sp[i]) && sp[i]!=a->chain[n-1])a->chain[n++]=sp[i];
+}
+static void big_site_note(uintptr_t begin,uintptr_t bytes) {
+ for(unsigned i=0;i<RIO_BIG_ALLOCS;++i) {
+  if(begin<big_allocs[i].begin || begin>=big_allocs[i].end)continue;
+  const uint32_t *chain=big_allocs[i].chain;
+  for(unsigned j=0;j<16;++j) {
+   if(!big_sites[j].spans) {
+    memcpy(big_sites[j].chain,chain,sizeof(big_sites[j].chain));
+    uintptr_t m=gangstar_draw_material;big_sites[j].name[0]=0;
+    if(m){uintptr_t shared=*(const uintptr_t *)(m+28);if(shared){const char *t=(const char *)(shared+4);unsigned k=0;while(k<sizeof(big_sites[j].name)-1 && t[k]>=32 && t[k]<127){big_sites[j].name[k]=t[k];++k;}big_sites[j].name[k]=0;}}
+   }
+   if(!memcmp(big_sites[j].chain,chain,sizeof(big_sites[j].chain))){++big_sites[j].spans;big_sites[j].bytes+=bytes;return;}
+  }
+  return;
+ }
+}
+static void big_site_report(void) {
+ pthread_mutex_lock(&lock);typeof(big_sites) b;memcpy(b,big_sites,sizeof(b));memset(big_sites,0,sizeof(big_sites));pthread_mutex_unlock(&lock);
+ for(unsigned j=0;j<16 && b[j].spans;++j)
+  l_info("RIO_COPY_SITE spans=%u bytes=%llu material=%s chain=%x,%x,%x,%x,%x,%x",b[j].spans,(unsigned long long)b[j].bytes,b[j].name[0]?b[j].name:"?",
+   (unsigned)b[j].chain[0],(unsigned)b[j].chain[1],(unsigned)b[j].chain[2],(unsigned)b[j].chain[3],(unsigned)b[j].chain[4],(unsigned)b[j].chain[5]);
+}
 void gangstar_vertex_snapshot_attribute(uintptr_t begin,uintptr_t end,unsigned rule) {
  if(rule>2)rule=0;
- pthread_mutex_lock(&lock);++copy_rules[rule].spans;copy_rules[rule].bytes+=end-begin;pthread_mutex_unlock(&lock);
+ pthread_mutex_lock(&lock);++copy_rules[rule].spans;copy_rules[rule].bytes+=end-begin;copy_material_note(end-begin);
+ if(rule==2)big_site_note(begin,end-begin);
+ pthread_mutex_unlock(&lock);
 }
 static void copy_rule_report(void) {
  pthread_mutex_lock(&lock);typeof(copy_rules) r;memcpy(r,copy_rules,sizeof(r));memset(copy_rules,0,sizeof(copy_rules));pthread_mutex_unlock(&lock);
@@ -44,6 +126,9 @@ void gangstar_vertex_snapshot_failure(unsigned reason,const void *source,size_t 
  if(reports++<4)l_warn("RIO_SNAPSHOT_FAILURE reason=%u source=%p bytes=%u limit=%p stride=%u vertices=%u",reason,source,(unsigned)bytes,(void *)limit,stride,vertices);
 }
 static uintptr_t tracked_process_alloc(uintptr_t heap,int bytes) {
+#ifndef GANGSTAR_RELEASE_BUILD
+ uint32_t caller=(uint32_t)(uintptr_t)__builtin_return_address(0);
+#endif
  uintptr_t result=original_alloc(heap,bytes);
  if(result && bytes>0) {
   pthread_mutex_lock(&lock);rio_scratch_add(&registry,result,(size_t)bytes);++additions;
@@ -55,6 +140,7 @@ static uintptr_t tracked_process_alloc(uintptr_t heap,int bytes) {
   if(result<bounds[0] || result>=bounds[1])++heap_stats.outside;
   heap_stats.live+=(unsigned)bytes;if(heap_stats.live>heap_stats.peak_live)heap_stats.peak_live=heap_stats.live;
   heap_stats.frame+=(unsigned)bytes;
+  if(bytes>=32768){volatile uint32_t here;big_alloc_note(result,(size_t)bytes,caller,(const uint32_t *)&here);}
 #endif
   pthread_mutex_unlock(&lock);
  }
@@ -119,6 +205,8 @@ void gangstar_vertex_scratch_report(void) {
    (unsigned long long)spans,(unsigned long long)same,(unsigned long long)unchanged);
  }
  copy_rule_report();
+ copy_material_report();
+ big_site_report();
 #endif
 }
 #ifndef GANGSTAR_RELEASE_BUILD

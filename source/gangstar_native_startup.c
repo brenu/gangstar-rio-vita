@@ -1569,6 +1569,96 @@ static struct {uint64_t calls,us,worst;unsigned samples;uint32_t random;} cull_l
 enum { RIO_PHASE_REGISTER_TREE=35, RIO_PHASE_CULL_PREPARE=39, RIO_PHASE_LOOKUP_BASE=42, RIO_PHASE_NATIVE_TID=46, RIO_PHASE_SUBMIT_BASE=47, RIO_PHASE_COUNT=57 };
 static RioPhaseTotals phase_window[RIO_PHASE_COUNT];
 static struct {uint64_t calls,us;unsigned samples;uint32_t random;} submit_sample[8]={{.random=0x634128afu},{.random=0xa1345f71u},{.random=0x619f341bu},{.random=0xa312f75du},{.random=0x71365fadu},{.random=0xc31572abu},{.random=0x84732ab1u},{.random=0x6734adefu}};
+#ifdef GANGSTAR_MATERIAL_CLONE_REUSE
+#include "gangstar_material_reuse.h"
+/* See gangstar_material_reuse.h: keep the batch-material clone when a dirty
+ * material is byte-identical to it, instead of destroying and recloning. */
+static int matreuse_state;   // 0 unresolved, 1 on, -1 off
+static unsigned (*matreuse_technique)(uintptr_t);
+static void (*matreuse_unset)(uintptr_t,unsigned);
+static unsigned matreuse_equal,matreuse_different;
+static int matreuse_ready(void) {
+ if(matreuse_state)return matreuse_state>0;
+ matreuse_state=-1;
+ uintptr_t t=so_symbol(&so_mod,"_ZNK6glitch5video9CMaterial12getTechniqueEv");
+ uintptr_t u=so_symbol(&so_mod,"_ZN6glitch5video9CMaterial20unsetParametersDirtyEh");
+ // getTechnique: push {r4-r10,lr}; ldr r3,[r0,#4]. unsetParametersDirty: push {r4-r7,lr}; and r3,r1,#31.
+ if(t && u && ((const uint32_t *)t)[0]==0xe92d47f0 && ((const uint32_t *)t)[1]==0xe5903004 &&
+    ((((const uint32_t *)u)[0]==0xe92d40f0 && ((const uint32_t *)u)[1]==0xe201301f) ||
+     ((const uint32_t *)u)[0]==0xe51ff004)) {   // or already wrapped by the diag native profiler (ldr pc,[pc,#-4])
+  matreuse_technique=(unsigned (*)(uintptr_t))t;matreuse_unset=(void (*)(uintptr_t,unsigned))u;matreuse_state=1;
+  l_info("Gangstar: batch material clone reuse on");
+ } else l_warn("Gangstar: CMaterial layout not recognised; batch material clone reuse off");
+ return matreuse_state>0;
+}
+static void material_reuse_before(uintptr_t driver,uintptr_t material_ref,uintptr_t pass) {
+ if(!material_ref || !matreuse_ready())return;
+ uint32_t material=*(const uint32_t *)material_ref;
+ // Cheap filter before getTechnique (which takes a spin lock): same source and pass.
+ if(!material || *(const uint32_t *)(driver+284)!=material || *(const uint8_t *)(driver+288)!=(pass&0xffu))return;
+ unsigned technique=matreuse_technique(material)&0xffu;
+ int verdict=rio_material_reuse_check((uint32_t)driver,material,(unsigned)pass,technique);
+ if(verdict==RIO_MATREUSE_EQUAL) {
+  // What the driver does after cloning, then its clean-path condition.
+  matreuse_unset(material,(unsigned)pass&0xffu);
+  *(uint8_t *)(driver+236)=(uint8_t)pass;
+  ++matreuse_equal;
+ }
+ else if(verdict==RIO_MATREUSE_DIFFERENT)++matreuse_different;
+}
+#endif
+#ifndef GANGSTAR_RELEASE_BUILD
+/* Diagnostic census of the batch-material clone in IVideoDriver::setMaterial
+ * (kind 0). While batching, the driver keeps a clone of the current material
+ * (+280), its source (+284) and pass (+288); a different material, or the same
+ * one with dirty parameters, destroys that clone and calls cloneHeap (kind 3)
+ * again. Counts why clones happen, to size a reuse before changing anything. */
+static unsigned mat_calls,mat_batching,mat_clones,mat_same_pass,mat_same_other_pass,mat_recent,mat_new,mat_outside,mat_clone_counter;
+static int mat_depth;
+static uintptr_t mat_recent_list[8];static unsigned mat_recent_next;
+static void material_census_after(uintptr_t driver,uintptr_t material,unsigned pass,uintptr_t previous,unsigned previous_pass,unsigned before) {
+ if(mat_clone_counter==before || !material)return;
+ ++mat_clones;
+ if(material==previous){if(pass==previous_pass)++mat_same_pass;else ++mat_same_other_pass;return;}
+ int seen=0;for(unsigned i=0;i<8;++i)seen|=mat_recent_list[i]==material;
+ if(seen)++mat_recent;
+ else {++mat_new;mat_recent_list[mat_recent_next]=material;mat_recent_next=(mat_recent_next+1)&7;}
+ (void)driver;
+}
+void gangstar_material_census_report(void) {
+ l_info("RIO_MATERIAL_CLONE calls=%u batching=%u clones=%u same_pass=%u same_other_pass=%u recent8=%u new=%u outside=%u",
+  mat_calls,mat_batching,mat_clones,mat_same_pass,mat_same_other_pass,mat_recent,mat_new,mat_outside);
+#ifdef GANGSTAR_MATERIAL_CLONE_REUSE
+ l_info("RIO_MATERIAL_REUSE kept=%u stale=%u",matreuse_equal,matreuse_different);
+ matreuse_equal=matreuse_different=0;
+#endif
+ mat_calls=mat_batching=mat_clones=mat_same_pass=mat_same_other_pass=mat_recent=mat_new=mat_outside=0;
+}
+#endif
+/* setMaterial (submit kind 0) and cloneHeap (kind 3) extras: clone reuse and
+ * the diagnostic clone census. Kept outside the clone-name block, which the
+ * host test compiles on its own. */
+#define RIO_MATERIAL_SUBMIT_HOOK 1
+static int material_submit(unsigned kind,NativeCall original,uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d,uintptr_t *result) {
+#ifdef GANGSTAR_MATERIAL_CLONE_REUSE
+ if(kind==0 && a)material_reuse_before(a,b,c);
+#endif
+#ifndef GANGSTAR_RELEASE_BUILD
+ if(kind==0 && a) {
+  uintptr_t material=b?*(const uintptr_t *)b:0,previous=*(const uintptr_t *)(a+284);
+  unsigned previous_pass=*(const uint8_t *)(a+288),before=mat_clone_counter;
+  ++mat_calls;mat_batching+=(*(const uint32_t *)(a+120)&2)!=0;
+  ++mat_depth;*result=original(a,b,c,d);--mat_depth;
+  material_census_after(a,material,(unsigned)(c&0xff),previous,previous_pass,before);
+  {extern uintptr_t gangstar_draw_material;gangstar_draw_material=material;}
+  return 1;
+ }
+ if(kind==3){++mat_clone_counter;if(!mat_depth)++mat_outside;}
+#else
+ (void)kind;(void)original;(void)a;(void)b;(void)c;(void)d;(void)result;
+#endif
+ return 0;
+}
 // Only the frame thread uses this slot, reset at the start of each frame.
 // The first native lookup still initializes/reads real TLS. Every worker
 // lookup continues through the original implementation.
@@ -1621,6 +1711,9 @@ static int native_probe_needed(unsigned i) {
          0;
  }
  // Keep native ID cache, clone-name reuse, and partial lightmap reads.
+#ifdef GANGSTAR_MATERIAL_CLONE_REUSE
+ if(i==PHASE_BASE+RIO_PHASE_SUBMIT_BASE)return 1;   // setMaterial: batch material clone reuse
+#endif
  return i==PHASE_BASE+46 || i==PHASE_BASE+50 || i==PHASE_BASE+54 ||
         i==PHASE_BASE+55 || i==PHASE_BASE+56;
 #endif
@@ -1637,6 +1730,9 @@ static int native_probe_needed(unsigned i) {
 static uintptr_t clone_name_data;
 static uint64_t clone_name_hits;
 static uintptr_t submit_native_call(unsigned kind,NativeCall original,uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d) {
+#ifdef RIO_MATERIAL_SUBMIT_HOOK
+ {uintptr_t result;if(material_submit(kind,original,a,b,c,d,&result))return result;}
+#endif
  if(kind==3) {
   uintptr_t previous=clone_name_data;
   clone_name_data=0;

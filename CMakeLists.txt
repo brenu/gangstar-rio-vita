@@ -331,6 +331,14 @@ option(GANGSTAR_FAST_SMALL_MEMCPY "Copy 128 bytes or less inline instead of thro
 if (GANGSTAR_FAST_SMALL_MEMCPY)
   add_definitions(-DGANGSTAR_FAST_SMALL_MEMCPY)
 endif()
+option(GANGSTAR_MATERIAL_CLONE_REUSE "Keep the batch material clone in setMaterial when a dirty material is byte-identical to it" OFF)
+if (GANGSTAR_MATERIAL_CLONE_REUSE)
+  add_definitions(-DGANGSTAR_MATERIAL_CLONE_REUSE)
+endif()
+option(GANGSTAR_FIND_RANDOM_THROTTLE "Retry an ObjectFindRandom script command that found nothing every 200 ms instead of every frame" OFF)
+if (GANGSTAR_FIND_RANDOM_THROTTLE)
+  add_definitions(-DGANGSTAR_FIND_RANDOM_THROTTLE)
+endif()
 option(GANGSTAR_SCRIPT_PACING "Hold script commands to the next frame once scripts used 10 ms in a frame (spreads mission spawn bursts)" OFF)
 if (GANGSTAR_SCRIPT_PACING)
   add_definitions(-DGANGSTAR_SCRIPT_PACING)
@@ -472,6 +480,7 @@ set(SOURCES
     source/gangstar_script_pace.c
     source/gangstar_static_query.c
     source/gangstar_memcpy.c
+    source/gangstar_find_random.c
     source/gangstar_gpu_skin.c
     source/gangstar_gpu_skin_batch.c
     source/gangstar_atlas_stream.c

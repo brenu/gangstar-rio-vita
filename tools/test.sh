@@ -170,6 +170,10 @@ cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall 
 work/tests/gangstar_static_query
 cc -std=gnu11 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_memcpy.c -o work/tests/gangstar_memcpy
 work/tests/gangstar_memcpy
+cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_find_random.c -o work/tests/gangstar_find_random
+work/tests/gangstar_find_random
+cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_material_reuse.c -o work/tests/gangstar_material_reuse
+work/tests/gangstar_material_reuse
 work/tests/gangstar_script_pace
 cc -std=c11 -D_GNU_SOURCE -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I tools/test_mocks -I source -pthread source/gangstar_atlas_stream.c tools/test_gangstar_atlas_stream.c -o work/tests/gangstar_atlas_stream_asan
 cc -std=c11 -O2 -Wall -Wextra -Werror -I lib/vitagl/source tools/test_vgl_ram_shader_cache.c -o work/tests/vgl_ram_shader_cache

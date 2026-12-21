@@ -568,6 +568,9 @@ void so_patch(void) {
     gangstar_review_popup_guard();
     gangstar_spawn_gc_guard();
     gangstar_wait_get_in_guard();
+#ifdef GANGSTAR_FIND_RANDOM_THROTTLE
+    { void gangstar_find_random_install(void); gangstar_find_random_install(); }
+#endif
 #if defined(GANGSTAR_FAST_SMALL_MEMCPY) && !defined(GANGSTAR_RELEASE_BUILD)
     { void gangstar_memcpy_bench(void); gangstar_memcpy_bench(); }
 #endif
