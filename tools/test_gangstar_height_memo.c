@@ -22,9 +22,20 @@ int main(void) {
     slot[600] ^= 1; assert(!rio_height_memo_lookup(&memo, key, pos, radius, slot)); slot[600] ^= 1;
     slot[0] ^= 0x80; assert(!rio_height_memo_lookup(&memo, key, pos, radius, slot)); slot[0] ^= 0x80;
     slot[615] ^= 1; assert(!rio_height_memo_lookup(&memo, key, pos, radius, slot)); slot[615] ^= 1;
-    // Unaligned slots fall back to a byte compare with the same answers.
+    // Every single-bit change anywhere in the slot changes the hash.
+    uint32_t base[2], h[2]; rio_height_slot_hash(slot, base);
+    for (unsigned i = 0; i < RIO_HEIGHT_SLOT_BYTES; ++i)
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            slot[i] ^= (unsigned char)(1u << bit); rio_height_slot_hash(slot, h); slot[i] ^= (unsigned char)(1u << bit);
+            assert(h[0] != base[0] && h[1] != base[1]);
+        }
+    // Swapping two words (same bytes, other order) changes it too.
+    { uint32_t a, b; memcpy(&a, slot + 8, 4); memcpy(&b, slot + 12, 4); memcpy(slot + 8, &b, 4); memcpy(slot + 12, &a, 4);
+      rio_height_slot_hash(slot, h); assert(h[0] != base[0] || h[1] != base[1]);
+      memcpy(slot + 8, &a, 4); memcpy(slot + 12, &b, 4); }
+    // Unaligned slots hash through memcpy to the same value.
     static unsigned char raw[RIO_HEIGHT_SLOT_BYTES + 1]; memcpy(raw + 1, slot, sizeof(slot));
-    assert(rio_height_slot_equal(raw + 1, slot)); raw[300] ^= 4; assert(!rio_height_slot_equal(raw + 1, slot));
+    rio_height_slot_hash(raw + 1, h); assert(h[0] == base[0] && h[1] == base[1]);
     // Every RIO_HEIGHT_MEMO_REFRESH-th reuse asks for a real call.
     unsigned refreshed = 0;
     for (unsigned i = 0; i < 8; ++i)
@@ -53,5 +64,5 @@ int main(void) {
             }
             assert(present <= RIO_HEIGHT_MEMO_ENTRIES);
         }
-    puts("Height memo: hashed slot index under churn, exact-input reuse with stored steps, slot/position/radius misses, periodic refresh and LRU eviction passed");
+    puts("Height memo: slot hash bit sensitivity and alignment, hashed slot index under churn, exact-input reuse with stored steps, slot/position/radius misses, periodic refresh and LRU eviction passed");
 }

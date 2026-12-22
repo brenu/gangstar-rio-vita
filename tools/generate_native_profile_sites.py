@@ -40,7 +40,9 @@ for s in secs:
         syms.setdefault(value, (name, size))
 names = [v[0] for v in syms.values()]
 demangled = dict(zip(names, subprocess.run(['c++filt'], input='\n'.join(names), capture_output=True, text=True).stdout.splitlines()))
-loader = set(re.findall(r'"(_Z[A-Za-z0-9_]+)"', '\n'.join(p.read_text(errors='replace') for p in (root / 'source').rglob('*.[ch]'))))
+# The repeat census is never built with the profiler (CMake refuses), so its hooks don't count.
+loader = set(re.findall(r'"(_Z[A-Za-z0-9_]+)"', '\n'.join(p.read_text(errors='replace') for p in (root / 'source').rglob('*.[ch]')
+                                                              if p.name != 'gangstar_repeat_census.c')))
 def relocatable(w):
     if w >> 28 != 0xE: return False
     op = (w >> 25) & 7; rn, rd, rs, rm = (w >> 16) & 15, (w >> 12) & 15, (w >> 8) & 15, w & 15
@@ -61,12 +63,14 @@ for a in range(TEXT_LO, TEXT_HI, 4):
         imm = w & 0xffffff
         if imm & 0x800000: imm -= 1 << 24
         targets.add(a + 8 + imm * 4)
-want = re.compile(r'(load|Load|init\b|Init|create|Create|read|Read|parse|Parse|open|Open|decompress|inflate|Inflate|stream|Stream|build|Build|spawn|Spawn|register|Register|Update|update|unload|Unload|compile|Compile|Resource|Texture|Mesh|Material|Collada|DDS|Image|Decode|decode)')
+want = re.compile(r'(drawPrimitives|drawMeshBuffer|drawPendingBatch|load|Load|init\b|Init|create|Create|read|Read|parse|Parse|open|Open|decompress|inflate|Inflate|stream|Stream|build|Build|spawn|Spawn|register|Register|Update|update|unload|Unload|compile|Compile|Resource|Texture|Mesh|Material|Collada|DDS|Image|Decode|decode|Animate|animate|animation|Animation|Traversal|drawAll|_Draw|Step|Solve|cull|render)')
 skip = re.compile(r'(png|operator|~|::Get|::get|::Is|::is|::Set|::set|std::|boost::|__|Clone|clone|vector|basic_string|SAllocator|TClass|Delegate)')
+# Per-frame animation work whose signatures mention boost:: (skipped above).
+force = re.compile(r'(applyAnimationValues|animateEx|AnimatorBlender|AnimatorTrackBlender|AnimatorSet::|CharacterAnimator::|SkinTechnique|drawPrimitives|drawMeshBuffer|drawPendingBatch)')
 sites = []
 for addr, (name, size) in sorted(syms.items()):
     d = demangled[name]
-    if name in loader or not want.search(d) or skip.search(d): continue
+    if name in loader or not want.search(d) or (skip.search(d) and not force.search(d)): continue
     w0, w1 = u32(addr), u32(addr + 4)
     if relocatable(w0) and relocatable(w1) and addr + 4 not in targets:
         sites.append((addr, w0, w1, d))

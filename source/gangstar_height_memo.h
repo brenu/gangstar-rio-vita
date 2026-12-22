@@ -12,7 +12,12 @@
  * (incremented once per step) and per-query loop stamps in the triangle table;
  * it reads the static terrain mesh. So the same slot contents, position and
  * radius give the same outputs: a memo hit returns the stored value and adds
- * the stored steps, when the slot is byte-identical to the stored copy. Every
+ * the stored steps, when the slot is byte-identical to the slot the stored
+ * call left behind. That is checked with a 64-bit hash of the slot's 616 bytes
+ * (two independent 32-bit lanes) instead of a stored copy: a hit then reads
+ * only the live slot, and the table is ~10 KB instead of ~170 KB, which did
+ * not stay in cache (the copy compare cost ~1.5% of the frame thread at the
+ * end area, 21 Dec 2026). A false match needs a 64-bit collision. Every
  * RIO_HEIGHT_MEMO_REFRESH-th reuse calls the original anyway, bounding
  * staleness if streamed terrain under a slot changes. Skipping a call also
  * skips its loop stamps, which can only make the engine's "already visited"
@@ -33,7 +38,7 @@
 typedef struct {
     uintptr_t slot;                       // PhysicInfo address (0: free)
     uint32_t pos[3], radius, result, steps, reuses, age;
-    unsigned char after[RIO_HEIGHT_SLOT_BYTES] __attribute__((aligned(4)));
+    uint32_t after[2];                    // hash of the slot the stored call left behind
 } RioHeightMemoEntry;
 typedef struct {
     RioHeightMemoEntry entries[RIO_HEIGHT_MEMO_ENTRIES];
@@ -42,13 +47,20 @@ typedef struct {
     unsigned hits, misses, refreshes, stored;
 } RioHeightMemo;
 
-// Slot comparison, 4 bytes at a time: newlib's memcmp compares bytes one by
-// one and cost ~2% of the frame thread at ~108 queries per frame (hardware).
-static inline int rio_height_slot_equal(const void *a, const void *b) {
-    if (((uintptr_t)a | (uintptr_t)b) & 3) return !memcmp(a, b, RIO_HEIGHT_SLOT_BYTES);
-    const uint32_t *x = a, *y = b;
-    for (unsigned i = 0; i < RIO_HEIGHT_SLOT_BYTES / 4; ++i) if (x[i] != y[i]) return 0;
-    return 1;
+// Hash of a slot's bytes, two independent 32-bit lanes, 4 bytes at a time.
+static inline uint32_t rio_height_rotl(uint32_t x, unsigned r) { return (x << r) | (x >> (32 - r)); }
+static inline void rio_height_slot_hash(const void *slot, uint32_t out[2]) {
+    uint32_t h1 = 0x811c9dc5u, h2 = 0x2545f491u;
+    const unsigned char *b = slot;
+    for (unsigned i = 0; i < RIO_HEIGHT_SLOT_BYTES; i += 4) {
+        uint32_t w;
+        if ((uintptr_t)slot & 3) memcpy(&w, b + i, 4); else w = *(const uint32_t *)(const void *)(b + i);
+        h1 = rio_height_rotl((h1 ^ w) * 0x9e3779b1u, 15);
+        h2 = rio_height_rotl(h2 + w * 0x85ebca77u, 13) * 5u + 0xe6546b64u;
+    }
+    h1 ^= h1 >> 16; h1 *= 0x85ebca6bu; h1 ^= h1 >> 13; h1 *= 0xc2b2ae35u; h1 ^= h1 >> 16;
+    h2 ^= h2 >> 15; h2 *= 0x2c1b3c6du; h2 ^= h2 >> 12; h2 *= 0x297a2d39u; h2 ^= h2 >> 15;
+    out[0] = h1; out[1] = h2;
 }
 // Slot -> entry: open-addressed index (twice the entries, linear probing) instead of
 // scanning every entry; the scan cost ~2% of the frame thread at ~108 queries per frame.
@@ -81,8 +93,9 @@ static inline void rio_height_memo_index_add(RioHeightMemo *m, uintptr_t slot, u
 static inline const RioHeightMemoEntry *rio_height_memo_lookup(RioHeightMemo *m, uintptr_t slot,
     const uint32_t pos[3], uint32_t radius, const void *slot_now) {
     RioHeightMemoEntry *e = rio_height_memo_entry(m, slot);
-    if (!e || e->radius != radius || memcmp(e->pos, pos, sizeof(e->pos)) ||
-        !rio_height_slot_equal(e->after, slot_now)) { ++m->misses; return NULL; }
+    if (!e || e->radius != radius || memcmp(e->pos, pos, sizeof(e->pos))) { ++m->misses; return NULL; }
+    uint32_t now[2]; rio_height_slot_hash(slot_now, now);
+    if (now[0] != e->after[0] || now[1] != e->after[1]) { ++m->misses; return NULL; }
     if (++e->reuses >= RIO_HEIGHT_MEMO_REFRESH) { e->reuses = 0; ++m->refreshes; return NULL; }
     e->age = ++m->age; ++m->hits;
     return e;
@@ -108,7 +121,7 @@ static inline void rio_height_memo_store(RioHeightMemo *m, uintptr_t slot, const
         rio_height_memo_index_add(m, slot, (unsigned)(e - m->entries));
     }
     e->slot = slot; memcpy(e->pos, pos, sizeof(e->pos)); e->radius = radius;
-    memcpy(e->after, slot_after, RIO_HEIGHT_SLOT_BYTES);
+    rio_height_slot_hash(slot_after, e->after);
     e->result = result; e->steps = steps; e->age = ++m->age; ++m->stored;
 }
 #endif

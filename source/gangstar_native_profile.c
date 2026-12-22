@@ -31,6 +31,7 @@ __asm__(
     "  push {r0-r3, r12, lr}\n"      /* r12 = site index (from the per-site stub) */
     "  mov r0, r12\n"
     "  ldr r1, [sp, #20]\n"          /* caller's return address */
+    "  ldr r2, [sp, #4]\n"           /* the call's second argument (r1), for scope censuses */
     "  bl rio_prof_enter\n"          /* r0 = original code, r1 = timed? */
     "  str r0, [sp, #16]\n"
     "  cmp r1, #0\n"
@@ -55,18 +56,91 @@ static uintptr_t targets[RIO_PROF_SITES];
 static uint8_t disabled[RIO_PROF_SITES];
 static struct { uint64_t incl; uint32_t calls; } life[RIO_PROF_SITES];
 static struct { uint64_t self, incl; uint32_t calls; } frame[RIO_PROF_SITES];
+/* Steady-state averages: every RIO_PROF_WINDOW frames, the functions with the
+ * most inclusive time per frame (parents included, so it reads as a tree). */
+#define RIO_PROF_WINDOW 300
+#define RIO_PROF_WINDOW_TOP 40
+static struct { uint64_t self, incl; uint32_t calls; } window[RIO_PROF_SITES];
+static unsigned window_frames;
+static uint64_t window_frame_us;
 static uint16_t touched[RIO_PROF_SITES];
 static unsigned touched_count, installed, disabled_count;
-static struct { uint32_t index; uintptr_t lr; uint64_t start, child; } stack[RIO_PROF_DEPTH];
+static struct { uint32_t index; uintptr_t lr, arg1; uint64_t start, child; int scope; } stack[RIO_PROF_DEPTH];
+
+/* Scopes: while one of these functions is on the main thread's stack, count
+ * every hooked call under it (even untimed ones) and its inclusive time.
+ *   0: CustomSkyBoxSceneNode::render
+ *   1: SAnimateAndUpdateAbsolutePositionTraversal::traverse (also walks the
+ *      animated tree on exit: nodes per top-level child, to size a split) */
+#define RIO_PROF_SCOPES 2
+static const uint32_t scope_offsets[RIO_PROF_SCOPES] = { 0x473118, 0x67a464 };
+static const char *const scope_names[RIO_PROF_SCOPES] = { "skybox_render", "anim_traverse" };
+static int scope_index[RIO_PROF_SCOPES] = { -1, -1 };
+static unsigned scope_depth[RIO_PROF_SCOPES], scope_active;
+static struct { uint64_t incl; uint32_t calls; } scope_window[RIO_PROF_SCOPES][RIO_PROF_SITES];
+int gangstar_prof_scope_active(unsigned scope) { return scope < RIO_PROF_SCOPES && scope_depth[scope]; }
+
+#define RIO_ANIM_ROOTS 4
+#define RIO_ANIM_CHILDREN 12
+typedef struct { uintptr_t node, vtable; uint32_t nodes; } RioAnimChild;
+static struct { uintptr_t root, vtable; uint32_t nodes, children, truncated; uint64_t us; RioAnimChild top[RIO_ANIM_CHILDREN]; } anim_roots[RIO_ANIM_ROOTS];
+static unsigned anim_root_count;
+// The traversal skips a node and its subtree when flag 0x2000 is set unless both 0x18 are.
+static int anim_skipped(uintptr_t node) {
+    uint32_t flags = *(const uint32_t *)(node + 248);
+    return (flags & 0x2000) && (flags & 0x18) != 0x18;
+}
+static uint32_t anim_count(uintptr_t node, unsigned *budget) {
+    // Children: intrusive list header at +220, each child's hook at child+4.
+    uintptr_t stackv[64]; unsigned sp = 0; uint32_t count = 0;
+    stackv[sp++] = node;
+    while (sp && *budget) {
+        uintptr_t n = stackv[--sp];
+        if (anim_skipped(n)) continue;
+        ++count; --*budget;
+        uintptr_t head = n + 220;
+        for (uintptr_t h = *(const uintptr_t *)head; h && h != head && sp < 64; h = *(const uintptr_t *)h) stackv[sp++] = h - 4;
+    }
+    return count;
+}
+static void anim_census(uintptr_t root, uint64_t us) {
+    if (!root || anim_root_count >= RIO_ANIM_ROOTS) return;
+    typeof(anim_roots[0]) *r = &anim_roots[anim_root_count++];
+    memset(r, 0, sizeof(*r));
+    r->root = root; r->vtable = *(const uintptr_t *)root; r->us = us;
+    unsigned budget = 50000;
+    if (anim_skipped(root)) return;
+    r->nodes = 1;
+    uintptr_t head = root + 220;
+    for (uintptr_t h = *(const uintptr_t *)head; h && h != head && budget; h = *(const uintptr_t *)h) {
+        uintptr_t c = h - 4; uint32_t n = anim_count(c, &budget);
+        r->nodes += n; ++r->children;
+        unsigned pos = RIO_ANIM_CHILDREN;
+        for (unsigned k = 0; k < RIO_ANIM_CHILDREN; ++k) if (r->top[k].nodes < n) { pos = k; break; }
+        if (pos == RIO_ANIM_CHILDREN) continue;
+        memmove(&r->top[pos + 1], &r->top[pos], (RIO_ANIM_CHILDREN - 1 - pos) * sizeof(r->top[0]));
+        r->top[pos] = (RioAnimChild){ c, *(const uintptr_t *)c, n };
+    }
+    r->truncated = !budget;
+}
 static unsigned depth;
 static int ready;
 static uint64_t fs_main_wait_us; static unsigned fs_main_waits;
 
-uint64_t rio_prof_enter(uint32_t index, uintptr_t lr) {
+uint64_t rio_prof_enter(uint32_t index, uintptr_t lr, uintptr_t arg1) {
     uintptr_t target = targets[index];
+    if (scope_active && ready && gangstar_wait_is_main())
+        for (unsigned k = 0; k < RIO_PROF_SCOPES; ++k) if (scope_depth[k]) ++scope_window[k][index].calls;
     if (!ready || disabled[index] || depth >= RIO_PROF_DEPTH ||
         frame[index].calls >= RIO_PROF_FRAME_CALLS || !gangstar_wait_is_main())
         return target;
+    int scope = -1;
+    for (unsigned k = 0; k < RIO_PROF_SCOPES; ++k) if (scope_index[k] == (int)index) scope = (int)k;
+    if (scope >= 0) {
+        if (!scope_depth[scope]++) ++scope_active;
+        ++scope_window[scope][index].calls;   // the scope function itself, counted once
+    }
+    stack[depth].scope = scope; stack[depth].arg1 = arg1;
     if (!frame[index].calls && !frame[index].incl) touched[touched_count++] = (uint16_t)index;
     ++frame[index].calls;
     stack[depth].index = index; stack[depth].lr = lr; stack[depth].child = 0;
@@ -81,6 +155,14 @@ uintptr_t rio_prof_leave(void) {
     uint32_t index = stack[depth].index;
     frame[index].incl += incl; frame[index].self += self;
     if (depth) stack[depth - 1].child += incl;
+    if (scope_active)
+        for (unsigned k = 0; k < RIO_PROF_SCOPES; ++k) if (scope_depth[k]) scope_window[k][index].incl += incl;
+    int scope = stack[depth].scope;
+    if (scope >= 0) {
+        if (!--scope_depth[scope]) --scope_active;
+        // Only in the window's last frame: the walk itself takes time.
+        if (scope == 1 && window_frames == RIO_PROF_WINDOW - 1) anim_census(stack[depth].arg1, incl);
+    }
     return stack[depth].lr;
 }
 
@@ -106,8 +188,10 @@ void gangstar_native_profile_frame(unsigned frame_number, uint64_t frame_us) {
                 (unsigned long long)frame[i].incl, frame[i].calls);
         }
     }
+    ++window_frames; window_frame_us += frame_us;
     for (unsigned t = 0; t < touched_count; ++t) {
         unsigned i = touched[t];
+        window[i].incl += frame[i].incl; window[i].self += frame[i].self; window[i].calls += frame[i].calls;
         life[i].incl += frame[i].incl; life[i].calls += frame[i].calls;
         // Very frequent, cheap functions only add overhead: stop timing them.
         if (!disabled[i] && life[i].calls >= 3000 && life[i].incl / life[i].calls < 40) {
@@ -116,6 +200,54 @@ void gangstar_native_profile_frame(unsigned frame_number, uint64_t frame_us) {
         frame[i].self = frame[i].incl = 0; frame[i].calls = 0;
     }
     touched_count = 0;
+    if (window_frames >= RIO_PROF_WINDOW) {
+        static uint16_t top[RIO_PROF_WINDOW_TOP];
+        unsigned used = 0;
+        for (unsigned i = 0; i < RIO_PROF_SITES; ++i) {
+            if (!window[i].incl) continue;
+            unsigned pos = used < RIO_PROF_WINDOW_TOP ? used++ : RIO_PROF_WINDOW_TOP;
+            if (pos == RIO_PROF_WINDOW_TOP && window[i].incl <= window[top[RIO_PROF_WINDOW_TOP - 1]].incl) continue;
+            if (pos == RIO_PROF_WINDOW_TOP) pos = RIO_PROF_WINDOW_TOP - 1;
+            while (pos && window[top[pos - 1]].incl < window[i].incl) { top[pos] = top[pos - 1]; --pos; }
+            top[pos] = (uint16_t)i;
+        }
+        l_info("RIO_PROF_AVG frames=%u frame_us=%llu", window_frames, (unsigned long long)(window_frame_us / window_frames));
+        for (unsigned k = 0; k < used; ++k) {
+            unsigned i = top[k];
+            l_info("RIO_PROF_AVG fn=0x%x incl_us=%llu self_us=%llu calls_x10=%u", (unsigned)rio_prof_sites[i].offset,
+                (unsigned long long)(window[i].incl / window_frames), (unsigned long long)(window[i].self / window_frames),
+                (unsigned)((uint64_t)window[i].calls * 10 / window_frames));
+        }
+        for (unsigned k = 0; k < RIO_PROF_SCOPES; ++k) {
+            if (scope_index[k] < 0) continue;
+            // Under each scope: the 30 functions with the most calls, with their time.
+            static uint16_t best[30]; unsigned n = 0;
+            for (unsigned i = 0; i < RIO_PROF_SITES; ++i) {
+                if (!scope_window[k][i].calls) continue;
+                unsigned pos = n < 30 ? n++ : 30;
+                if (pos == 30 && scope_window[k][i].calls <= scope_window[k][best[29]].calls) continue;
+                if (pos == 30) pos = 29;
+                while (pos && scope_window[k][best[pos - 1]].calls < scope_window[k][i].calls) { best[pos] = best[pos - 1]; --pos; }
+                best[pos] = (uint16_t)i;
+            }
+            for (unsigned j = 0; j < n; ++j)
+                l_info("RIO_PROF_SCOPE scope=%s fn=0x%x calls_x10=%u incl_us=%llu", scope_names[k], (unsigned)rio_prof_sites[best[j]].offset,
+                    (unsigned)((uint64_t)scope_window[k][best[j]].calls * 10 / window_frames),
+                    (unsigned long long)(scope_window[k][best[j]].incl / window_frames));
+        }
+        memset(scope_window, 0, sizeof(scope_window));
+        // The last frame's animated trees.
+        for (unsigned r = 0; r < anim_root_count; ++r) {
+            l_info("RIO_ANIM_TREE root=%p vtable=0x%x nodes=%u children=%u truncated=%u us=%llu", (void *)anim_roots[r].root,
+                (unsigned)(anim_roots[r].vtable - so_mod.load_addr), anim_roots[r].nodes, anim_roots[r].children,
+                anim_roots[r].truncated, (unsigned long long)anim_roots[r].us);
+            for (unsigned c = 0; c < RIO_ANIM_CHILDREN && anim_roots[r].top[c].nodes; ++c)
+                l_info("RIO_ANIM_CHILD root=%p child=%p vtable=0x%x nodes=%u", (void *)anim_roots[r].root, (void *)anim_roots[r].top[c].node,
+                    (unsigned)(anim_roots[r].top[c].vtable - so_mod.load_addr), anim_roots[r].top[c].nodes);
+        }
+        anim_root_count = 0;
+        memset(window, 0, sizeof(window)); window_frames = 0; window_frame_us = 0;
+    }
     static unsigned reports;
     if (!(++reports % 600))
     {
@@ -309,6 +441,9 @@ void gangstar_native_profile_install(void) {
         kuKernelFlushCaches((void *)address, 8);
         ++installed;
     }
+    for (unsigned k = 0; k < RIO_PROF_SCOPES; ++k)
+        for (unsigned i = 0; i < RIO_PROF_SITES; ++i)
+            if (rio_prof_sites[i].offset == scope_offsets[k] && targets[i]) scope_index[k] = (int)i;
     ready = installed != 0;
     l_info("RIO_PROF installed=%u of %u sites (room for %u) block=%p", installed, (unsigned)RIO_PROF_SITES, capacity, base);
 }

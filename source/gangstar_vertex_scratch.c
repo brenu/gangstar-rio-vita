@@ -106,9 +106,14 @@ static void big_site_report(void) {
   l_info("RIO_COPY_SITE spans=%u bytes=%llu material=%s chain=%x,%x,%x,%x,%x,%x",b[j].spans,(unsigned long long)b[j].bytes,b[j].name[0]?b[j].name:"?",
    (unsigned)b[j].chain[0],(unsigned)b[j].chain[1],(unsigned)b[j].chain[2],(unsigned)b[j].chain[3],(unsigned)b[j].chain[4],(unsigned)b[j].chain[5]);
 }
+// Copies made while the profiler's skybox scope is active (native profiler builds).
+int gangstar_prof_scope_active(unsigned) __attribute__((weak));
+static unsigned sky_spans;static uint64_t sky_bytes;
 void gangstar_vertex_snapshot_attribute(uintptr_t begin,uintptr_t end,unsigned rule) {
  if(rule>2)rule=0;
- pthread_mutex_lock(&lock);++copy_rules[rule].spans;copy_rules[rule].bytes+=end-begin;copy_material_note(end-begin);
+ pthread_mutex_lock(&lock);
+ if(gangstar_prof_scope_active && gangstar_prof_scope_active(0)){++sky_spans;sky_bytes+=end-begin;}
+ ++copy_rules[rule].spans;copy_rules[rule].bytes+=end-begin;copy_material_note(end-begin);
  if(rule==2)big_site_note(begin,end-begin);
  pthread_mutex_unlock(&lock);
 }
@@ -207,6 +212,10 @@ void gangstar_vertex_scratch_report(void) {
  copy_rule_report();
  copy_material_report();
  big_site_report();
+ if(gangstar_prof_scope_active) {
+  pthread_mutex_lock(&lock);unsigned ss=sky_spans;uint64_t sb=sky_bytes;sky_spans=0;sky_bytes=0;pthread_mutex_unlock(&lock);
+  l_info("RIO_COPY_SKY spans=%u bytes=%llu",ss,(unsigned long long)sb);
+ }
 #endif
 }
 #ifndef GANGSTAR_RELEASE_BUILD
