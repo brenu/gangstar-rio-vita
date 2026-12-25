@@ -32,6 +32,13 @@ int main(void) {
         assert(!rio_script_pace_check(&p, f + 1, 0x1000, t + 50000));
         assert(!rio_script_pace_check(&p, f + 1, 0x2000 + i, t + 50000 + B));
     }
-    puts("Script pacing: budget, same-frame hold, next-frame release, no two-frame hold, fresh frames and ring wrap passed");
+    // Only Script::update calls made from inside ScriptManager::update may be paced.
+    assert(rio_script_pace_caller(0x5554d0, 0x5553b8, 4480));
+    assert(rio_script_pace_caller(0x5553b8, 0x5553b8, 4480));
+    assert(!rio_script_pace_caller(0x5553b8 + 4480, 0x5553b8, 4480));
+    assert(!rio_script_pace_caller(0x59eee0, 0x5553b8, 4480));   // NativeReleaseShop
+    assert(!rio_script_pace_caller(0x5553b4, 0x5553b8, 4480));
+    assert(!rio_script_pace_caller(0x5554d0, 0, 4480));
+    puts("Script pacing: ScriptManager-only callers, budget, same-frame hold, next-frame release, no two-frame hold, fresh frames and ring wrap passed");
     return 0;
 }

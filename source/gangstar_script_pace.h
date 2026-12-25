@@ -31,6 +31,18 @@ static inline int rio_script_pace_check(RioScriptPace *p, unsigned frame, uint32
     return 1;
 }
 
+/* Pacing applies only to the Script::update calls ScriptManager::update makes
+ * each frame (story and mission scripts). Other callers run a script with
+ * Script::run + Script::update and expect it to finish in that call: leaving a
+ * shop (NativeReleaseShop runs CloseShopClothes, then leaves the shop menu),
+ * Teleport::Update, Shop::trigger, SaveGame::MiniSaveLoad, mission fail. Holding
+ * one of their commands reordered it after what the caller does next; leaving
+ * a clothes shop then left the player under the ground or the screen black
+ * until the pause menu was opened. `ret` is Script::update's return address. */
+static inline int rio_script_pace_caller(uintptr_t ret, uintptr_t manager, uint32_t manager_size) {
+    return manager && ret - manager < manager_size;
+}
+
 void gangstar_script_pace_install(void);
 void gangstar_script_pace_frame(unsigned frame);
 int gangstar_script_pace_defer(uint32_t command);
