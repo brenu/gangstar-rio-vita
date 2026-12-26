@@ -153,8 +153,52 @@ PTHR_INLINE int _cond_t_static_init(pthread_cond_t_bionic *cond, const pthread_c
     return result;
 }
 
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+/* Thread census for the release FPS log: every engine thread registers itself,
+ * and each report prints the CPU each one used per frame. */
+#define GANGSTAR_CENSUS_THREADS 64
+static SceUID census_ids[GANGSTAR_CENSUS_THREADS];
+static uint64_t census_clocks[GANGSTAR_CENSUS_THREADS];
+static uint32_t census_preempts[GANGSTAR_CENSUS_THREADS];
+static _Atomic unsigned census_count;
+void gangstar_thread_census_register(SceUID id) {
+    unsigned i = atomic_fetch_add(&census_count, 1);
+    if (i < GANGSTAR_CENSUS_THREADS) census_ids[i] = id; else atomic_store(&census_count, GANGSTAR_CENSUS_THREADS);
+}
+void gangstar_thread_census_report(unsigned frames) {
+    unsigned n = atomic_load(&census_count);
+    if (n > GANGSTAR_CENSUS_THREADS) n = GANGSTAR_CENSUS_THREADS;
+    for (unsigned i = 0; i < n; ++i) {
+        SceKernelThreadInfo info = {.size = sizeof(info)};
+        if (sceKernelGetThreadInfo(census_ids[i], &info) < 0) continue;
+        uint64_t clocks = info.runClocks;
+        uint64_t used = clocks - census_clocks[i];
+        uint32_t preempts = info.threadPreemptCount + info.intrPreemptCount;
+        if (census_clocks[i] && frames && used >= (uint64_t)frames * 50)
+            l_warn("RIO_THREAD_CPU name=%s prio=%d mask=0x%x cpu=%d run_us_per_frame=%u preempts=%u",
+                info.name, info.currentPriority, info.currentCpuAffinityMask, info.lastExecutedCpuId,
+                (unsigned)(used / frames), preempts - census_preempts[i]);
+        census_clocks[i] = clocks; census_preempts[i] = preempts;
+    }
+}
+typedef struct { void *(*start)(void *); void *param; } GangstarThreadStart;
+static void *gangstar_thread_trampoline(void *arg) {
+    GangstarThreadStart s = *(GangstarThreadStart *)arg;
+    free(arg);
+    gangstar_thread_census_register(sceKernelGetThreadId());
+    return s.start(s.param);
+}
+#endif
+
 int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr, void *(*start)(void *), void *param) {
     int ret;
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+    GangstarThreadStart *wrapped = malloc(sizeof(*wrapped));
+    if (wrapped) {
+        wrapped->start = start; wrapped->param = param;
+        start = gangstar_thread_trampoline; param = wrapped;
+    }
+#endif
 
     if (!attr) {
         pthread_attr_t a;
@@ -164,10 +208,17 @@ int pthread_create_soloader(pthread_t *thread, const pthread_attr_t_bionic *attr
         pthread_attr_destroy(&a);
     } else{
         ret = _attr_t_static_init((pthread_attr_t_bionic *) attr);
-        if (ret != 0) return ret;
+        if (ret != 0) {
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+            free(wrapped);
+#endif
+            return ret;
+        }
         ret = pthread_create(thread, attr->real_ptr, start, param);
     }
-
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+    if (ret && wrapped) free(wrapped);
+#endif
     return ret;
 }
 

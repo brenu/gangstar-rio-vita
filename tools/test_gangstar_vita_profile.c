@@ -14,6 +14,7 @@ static void stock(unsigned char *p) {
     put(p, 0x5c, 13000); put(p, 0x60, 60000);
     put(p, 0x8c, 9); put(p, 0x90, 5); put(p, 0x94, 4); put(p, 0x98, 3);
     put(p, 0xb8, 10); put(p, 0xbc, 4);
+    put(p, 0x114, 60); put(p, 0x4c, 40);   // despawn radii: placeholders inside the guard range
 }
 static void parse(RioProfileSettings *s, const char *text) { rio_profile_parse(s, text, strlen(text)); }
 
@@ -76,5 +77,43 @@ int main(void) {
     rio_profile_parse(&parsed, text, n);
     assert(n < sizeof(text) && !parsed.errors && parsed.enabled);
     for (size_t i = 0; i < RIO_PROFILE_FIELD_COUNT; ++i) assert(parsed.value[i] == defaults.value[i]);
-    puts("Vita performance profile: stock defaults, tested values, idempotence, tuning file, clamping, stock/disable, layout guard and example file passed");
+    {   // LOD override distance percentage: default, parse, clamp, stock, bad value, scaling and range guard.
+        RioProfileSettings l; rio_profile_defaults(&l);
+        assert(l.lod_percent == 100);
+        const char *a = "lodDistancePercent = 125\n";
+        rio_profile_parse(&l, a, strlen(a)); assert(l.lod_percent == 125 && !l.errors);
+        const char *b = "lodDistancePercent=4000\n"; rio_profile_parse(&l, b, strlen(b)); assert(l.lod_percent == RIO_PROFILE_LOD_MAX);
+        const char *b4 = "lodDistancePercent=400\n"; rio_profile_parse(&l, b4, strlen(b4)); assert(l.lod_percent == 400);
+        const char *c = "lodDistancePercent=10\n"; rio_profile_parse(&l, c, strlen(c)); assert(l.lod_percent == RIO_PROFILE_LOD_MIN);
+        const char *d = "lodDistancePercent=stock\n"; rio_profile_parse(&l, d, strlen(d)); assert(l.lod_percent == 100);
+        const char *e = "lodDistancePercent=far\n"; rio_profile_parse(&l, e, strlen(e)); assert(l.lod_percent == 100 && l.errors == 1);
+        {   // An optional field with an implausible stock value is skipped, the rest still apply.
+            unsigned char q[RIO_PROFILE_SIZE]; stock(q); put(q, 0x114, -7);
+            RioProfileSettings o; rio_profile_defaults(&o);
+            const char *t = "vehicleDespawnRadius=200\nfarPlaneHighResDist=11000\n"; rio_profile_parse(&o, t, strlen(t));
+            assert(rio_profile_apply(q, &o, NULL, NULL) == 1 && get(q, 0x114) == -7 && get(q, 0x5c) == 11000);
+        }
+        const char *tp = "lodTablePercent=250\n"; rio_profile_parse(&l, tp, strlen(tp));
+        assert(l.lod_table_percent == 250 && l.lod_percent == 100 && l.errors == 1);
+        // Whole-table scaling: static entries only.
+        assert(rio_profile_lod_table_entry("t1") && rio_profile_lod_table_entry("f0") &&
+               rio_profile_lod_table_entry("b1") && rio_profile_lod_table_entry("default"));
+        assert(!rio_profile_lod_table_entry("char0") && !rio_profile_lod_table_entry("car0") &&
+               !rio_profile_lod_table_entry("vehicle1") && !rio_profile_lod_table_entry("train0") &&
+               !rio_profile_lod_table_entry("none") && !rio_profile_lod_table_entry("") && !rio_profile_lod_table_entry(NULL));
+        {   // Streaming radii: parse, scale both together, and leave implausible values alone.
+            RioProfileSettings r; rio_profile_defaults(&r); assert(r.streaming_percent == 100);
+            const char *sp = "streamingRadiusPercent=150\n"; rio_profile_parse(&r, sp, strlen(sp)); assert(r.streaming_percent == 150 && !r.errors);
+            unsigned char q[RIO_PROFILE_SIZE]; stock(q); put(q, 0xd4, 4000); put(q, 0xe4, 6000);
+            int32_t a, k;
+            assert(rio_profile_scale_streaming(q, 150, &a, &k) && a == 4000 && k == 6000 && get(q, 0xd4) == 6000 && get(q, 0xe4) == 9000);
+            put(q, 0xd4, 0);
+            assert(!rio_profile_scale_streaming(q, 150, &a, &k) && get(q, 0xd4) == 0 && get(q, 0xe4) == 9000);
+        }
+        float v[3] = {80.0f, 60.0f, 0.0f};
+        assert(rio_profile_scale_lod(v, 3, 150) && v[0] == 120.0f && v[1] == 90.0f && v[2] == 0.0f);
+        float bad[2] = {110.0f, 5000.0f};
+        assert(!rio_profile_scale_lod(bad, 2, 150) && bad[0] == 110.0f && bad[1] == 5000.0f);
+    }
+    puts("Vita performance profile: LOD override percentage, stock defaults, tested values, idempotence, tuning file, clamping, stock/disable, layout guard and example file passed");
 }

@@ -66,7 +66,8 @@ for a in range(TEXT_LO, TEXT_HI, 4):
 want = re.compile(r'(drawPrimitives|drawMeshBuffer|drawPendingBatch|load|Load|init\b|Init|create|Create|read|Read|parse|Parse|open|Open|decompress|inflate|Inflate|stream|Stream|build|Build|spawn|Spawn|register|Register|Update|update|unload|Unload|compile|Compile|Resource|Texture|Mesh|Material|Collada|DDS|Image|Decode|decode|Animate|animate|animation|Animation|Traversal|drawAll|_Draw|Step|Solve|cull|render)')
 skip = re.compile(r'(png|operator|~|::Get|::get|::Is|::is|::Set|::set|std::|boost::|__|Clone|clone|vector|basic_string|SAllocator|TClass|Delegate)')
 # Per-frame animation work whose signatures mention boost:: (skipped above).
-force = re.compile(r'(applyAnimationValues|animateEx|AnimatorBlender|AnimatorTrackBlender|AnimatorSet::|CharacterAnimator::|SkinTechnique|drawPrimitives|drawMeshBuffer|drawPendingBatch)')
+force = re.compile(r'(applyAnimationValues|animateEx|AnimatorBlender|AnimatorTrackBlender|AnimatorSet::|CharacterAnimator::|SkinTechnique|drawPrimitives|drawMeshBuffer|drawPendingBatch'
+                   r'|SceneManager::|drawAll|::render\(|::onAnimate|::OnAnimate|::onRegisterSceneNode|::OnRegisterSceneNode|isCulled|Cull|::draw|::Draw|Batch|SkyBox|AppendMeshBuffer|CMaterial|CDriver|GLDriver|ShaderHandler|setTransform|setMaterial|beginScene|endScene|GS3DStuff::|Application::_)')
 sites = []
 for addr, (name, size) in sorted(syms.items()):
     d = demangled[name]

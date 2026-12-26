@@ -127,6 +127,14 @@ void gl_init() {
     GLboolean fallback = vglInitWithCustomSizes(0, 960, 544,
         ram_mib * 1024 * 1024, 96 * 1024 * 1024, physical_mib * 1024 * 1024, 0, SCE_GXM_MULTISAMPLE_NONE);
     graphics_ready = 1;
+#ifdef GANGSTAR_VITAGL_INDEX_COPY_MAX
+    {
+        extern int vglRioIndexCopySelfTest(void);
+        if (!vglRioIndexCopySelfTest())
+            fatal_error("vitaGL index copy self-test failed");
+        l_info("RIO_INDEX_COPY self-test passed");
+    }
+#endif
 #ifdef GANGSTAR_GL_QUEUE
     gangstar_glq_start();
 #endif
@@ -229,6 +237,11 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
 #endif
 #ifdef GANGSTAR_GPU_SKINNING
     {
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+        uint32_t hash = 2166136261u;
+        for (size_t i = 0; i < total_length; ++i) hash = (hash ^ (uint8_t)str[i]) * 16777619u;
+        l_warn("RIO_SKIN_SOURCE shader=%u hash=0x%x", shader, (unsigned)hash);
+#endif
         // Character shaders get Gameloft's GPU-skinning inputs so the engine skins on the GPU.
         char *gangstar_gpu_skin_patch(const char *, size_t, size_t *);
         size_t patched_length = 0;
@@ -414,6 +427,16 @@ void load_shader(GLuint shader, const char * string, size_t length) {
 
 
 void glLinkProgram_soloader(GLuint program) {
+#if defined(GANGSTAR_GPU_SKINNING) && defined(GANGSTAR_RELEASE_PERF_LOG)
+    GLuint attached[2]; GLsizei attached_count = 0;
+    glGetAttachedShaders(program, 2, &attached_count, attached);
+    for (GLsizei i = 0; i < attached_count; ++i) {
+        GLint type = 0;
+        glGetShaderiv(attached[i], GL_SHADER_TYPE, &type);
+        if (type == GL_VERTEX_SHADER)
+            l_warn("RIO_SKIN_LINK program=%u vertex=%u", program, attached[i]);
+    }
+#endif
     void *recipe = gangstar_shader_capture(program);
     uint64_t started = rio_diagnostic_clock();
     glLinkProgram(program);

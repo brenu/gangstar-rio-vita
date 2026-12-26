@@ -13,6 +13,7 @@ static uint64_t sceKernelGetProcessTimeWide(void){return ++clock_value;}
 static int gangstar_wait_is_main(void){return 1;}
 static void sink(const char *format,...){(void)format;}
 #define l_info(...) sink(__VA_ARGS__)
+#define l_warn(...) sink(__VA_ARGS__)
 '''+src+r'''
 typedef unsigned GLuint,GLenum;typedef int GLint,GLsizei;typedef char GLchar;typedef float GLfloat;typedef unsigned char GLboolean;
 static unsigned native_calls;

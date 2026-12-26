@@ -211,6 +211,9 @@ typedef struct texture {
 	GLboolean use_mips;
 	GLboolean dirty;
 	GLboolean overridden;
+#ifdef VGL_RIO_NEAR_MIPS
+	uint8_t rio_near_mip_bias;
+#endif
 	SceGxmTexture gxm_tex;
 	void *data;
 	void *palette_data;

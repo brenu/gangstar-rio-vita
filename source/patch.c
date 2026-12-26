@@ -578,6 +578,9 @@ void so_patch(void) {
 #ifdef GANGSTAR_NEON_MATRIX
     gangstar_matrix_guard();
 #endif
+#ifdef GANGSTAR_SCENE_TRANSFORM
+    { void gangstar_scene_transform_install(void); gangstar_scene_transform_install(); }
+#endif
 #ifdef GANGSTAR_NEON_VERTEX_XFORM
     gangstar_vertex_xform_install();
 #endif
@@ -586,6 +589,9 @@ void so_patch(void) {
 #endif
 #ifdef GANGSTAR_DIRECT_ATOMICS
     gangstar_atomics_install();
+#endif
+#ifdef GANGSTAR_UDIV_VFP
+    { void gangstar_udiv_vfp_install(void); gangstar_udiv_vfp_install(); }
 #endif
 #ifdef GANGSTAR_REPEAT_CENSUS
     { void gangstar_repeat_census_install(void); gangstar_repeat_census_install(); }
@@ -607,6 +613,24 @@ void so_patch(void) {
 #if defined(GANGSTAR_HEIGHT_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
     // The census wraps the same function; the memo is installed only without it.
     { void gangstar_height_memo_install(void); gangstar_height_memo_install(); }
+#endif
+#ifdef GANGSTAR_SKY_TIMING
+    { void gangstar_sky_timing_install(void); gangstar_sky_timing_install(); }
+#endif
+#ifdef GANGSTAR_FUNC_TIMING
+    { void gangstar_func_timing_install(void); gangstar_func_timing_install(); }
+#endif
+#ifdef GANGSTAR_PHYSICS_WALK
+    { void gangstar_physics_walk_install(void); gangstar_physics_walk_install(); }
+#endif
+#ifdef GANGSTAR_OBJECT_COLLECT
+    { void gangstar_object_collect_install(void); gangstar_object_collect_install(); }
+#endif
+#ifdef GANGSTAR_POSE_SPLIT
+    { void gangstar_pose_split_install(void); gangstar_pose_split_install(); }
+#endif
+#ifdef GANGSTAR_NEON_SKIN
+    { void gangstar_skin_neon_install(void); gangstar_skin_neon_install(); }
 #endif
     gangstar_iap_offline_install();
 #ifdef GANGSTAR_HIDE_TOUCH_BUTTONS

@@ -25,6 +25,10 @@
 
 #ifdef RIO_VERTEX_RANGE_COPY
 #include "utils/vertex_range.h"
+#ifdef RIO_INDEX_COPY_MAX
+#include "utils/index_copy_max.h"
+#include "utils/index_max.h"
+#endif
 static unsigned rio_range_draws, rio_range_trimmed;
 static uint64_t rio_range_saved;
 void vglGetVertexRangeStats(unsigned *draws,unsigned *trimmed,uint64_t *saved) {
@@ -419,6 +423,19 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
   }
  }
 #endif
+#ifdef RIO_INDEX_COPY_MAX
+ /* Client 16-bit indices: copy them into GPU memory and find the highest one
+  * in a single pass, instead of a scan in setup and a second copy at submit.
+  * The copied buffer and the vertex count are exactly what both passes gave. */
+ GLboolean rio_indices_in_gpu = GL_FALSE;
+ if (cur_program && type == GL_UNSIGNED_SHORT && !gpu_buf && !prim_is_non_native && count > 0 && !rio_vertex_count) {
+  uint16_t *copy = gpu_alloc_mapped_temp(count * sizeof(uint16_t));
+  if (copy) {
+   rio_vertex_count = rio_index_copy_max16(copy, src, (size_t)count) + 1;
+   src = copy; rio_indices_in_gpu = GL_TRUE;
+  }
+ }
+#endif
  if (cur_program != 0)
   is_draw_legal = _glDrawElements_CustomShadersRangeIMPL(src,count,rio_vertex_count,0,
    type!=GL_UNSIGNED_INT?SCE_GXM_INDEX_SOURCE_INDEX_16BIT:SCE_GXM_INDEX_SOURCE_INDEX_32BIT,rio_first_vertex);
@@ -431,7 +448,11 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
 	RIO_STAGE_END(1,rio_stage);
 	if (rio_draw_setup_ready(is_draw_legal))
 	{
-		if (rio_first_vertex) {
+		if (rio_first_vertex
+#ifdef RIO_INDEX_COPY_MAX
+		    || rio_indices_in_gpu
+#endif
+		    ) {
    /* The rebased buffer already belongs to the ordinary temporary GPU pool. */
    rio_stage=RIO_STAGE_BEGIN();
    sceGxmDraw(gxm_context,gxm_p,SCE_GXM_INDEX_FORMAT_U16,src,count);
@@ -678,3 +699,19 @@ void vglIndexPointerDefault() {
 
 	index_object = default_idx_ptr;
 }
+
+#ifdef RIO_INDEX_COPY_MAX
+/* On-device check of the NEON path: random arrays, misaligned starts. */
+int vglRioIndexCopySelfTest(void) {
+ static uint16_t a[1100],b[1100];
+ uint32_t seed=12345;
+ for(unsigned t=0;t<2000;++t){
+  unsigned n=(seed=seed*1103515245u+12345u)>>16;n%=1000;
+  unsigned off=((seed=seed*1103515245u+12345u)>>16)%5;
+  for(unsigned i=0;i<n;++i){seed=seed*1103515245u+12345u;a[off+i]=(uint16_t)(((seed>>16)%9)?((seed>>8)%65000):65535);}
+  uint32_t m=rio_index_copy_max16(b+((t*3)%7),a+off,n);
+  if(m!=rio_index_max16(a+off,n) || memcmp(b+((t*3)%7),a+off,n*2))return 0;
+ }
+ return 1;
+}
+#endif

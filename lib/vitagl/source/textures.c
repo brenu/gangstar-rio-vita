@@ -22,6 +22,21 @@
  */
 
 #include "shared.h"
+#ifdef VGL_RIO_NEAR_MIPS
+/* Narrow port API; no active-unit/binding state changes or allocations. */
+int vglPedestrianNearMips(unsigned name, unsigned bias, unsigned out[4]) {
+    if (!name || name >= TEXTURES_NUM || bias > 4) return 0;
+    texture *tex = &texture_slots[name];
+    unsigned w, h;
+    if (tex->status != TEX_VALID || !tex->data || tex->mip_count < 2 || tex->mip_count > 16) return 0;
+    vglGetTexSizes(&tex->gxm_tex, &w, &h);
+    if (w != 512 || h != 512 || tex->format != SCE_GXM_TEXTURE_FORMAT_ETC1_1BGR) return 0;
+    out[0] = tex->mip_count; out[1] = tex->use_mips;
+    out[2] = tex->lod_bias; out[3] = tex->mip_filter;
+    __atomic_store_n(&tex->rio_near_mip_bias, bias, __ATOMIC_RELAXED);
+    return 1;
+}
+#endif
 #ifdef VGL_ALPHA_SUBIMAGE_OVERWRITE
 #include "utils/alpha_overwrite.h"
 extern void gangstar_alpha_discard(size_t) __attribute__((weak));
@@ -1835,6 +1850,9 @@ inline __attribute__((always_inline)) void glGenTextures(GLsizei n, GLuint *res)
 			texture_slots[i].mip_start = -1;
 #endif
 			texture_slots[i].overridden = GL_FALSE;
+#ifdef VGL_RIO_NEAR_MIPS
+			texture_slots[i].rio_near_mip_bias = 0;
+#endif
 			texture_slots[i].use_mips = GL_FALSE;
 			texture_slots[i].min_filter = SCE_GXM_TEXTURE_FILTER_LINEAR;
 			texture_slots[i].mag_filter = SCE_GXM_TEXTURE_FILTER_LINEAR;

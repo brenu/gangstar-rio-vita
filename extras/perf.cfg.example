@@ -15,6 +15,22 @@ farPlaneHighResDist=stock
 # Low-resolution city distance (horizon). Stock 60000.
 farPlaneLowResDist=stock
 
+# Object LOD distances (trees, buildings, props), as a percentage of the
+# profile's own values (110 / 80 / 60). 50-1000; stock = 100.
+lodDistancePercent=stock
+
+# The rest of the object LOD table (entries the profile does not override:
+# a second tree type, foliage, small structures and the default for anything
+# else), as a percentage of their stock distances. People, vehicles and the
+# train are left alone. 50-1000; stock = 100.
+lodTablePercent=stock
+
+# World streaming: the radii inside which map cells load and stay loaded,
+# as a percentage of the profile's values (both scale together). Larger
+# means objects load farther away, at the cost of memory and loading work.
+# 50-1000; stock = 100.
+streamingRadiusPercent=stock
+
 # NPC animation round robin: NPCs nearer than this many metres animate every
 # frame; farther ones with a skippable animation share the per-frame budget.
 # Stock 10 and 4.
@@ -26,3 +42,7 @@ maxSpawn=stock
 maxSpawnCivilians=stock
 maxSpawnParkedVehicles=stock
 maxSpawnVehicles=stock
+
+# Distances past which traffic and pedestrians are removed. Not tested yet.
+vehicleDespawnRadius=stock
+civilianDespawnRadius=stock

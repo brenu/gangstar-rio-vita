@@ -191,6 +191,11 @@ static const void *texture_source_get(int archive, uint64_t offset, uint32_t siz
     ++made; saved += plan.skip;
     if (original && !background) { ++original_hits; original_hit_bytes += size; }
     l_info("RIO_LOD_CREATE name=%s original=%d source_bytes=%u reduced_bytes=%u width=%u height=%u", name, original, size, plan.output_size, rio_lod_u32(plan.header+16), rio_lod_u32(plan.header+12));
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+    if (rio_lod_pedestrian_name(name))
+        l_warn("RIO_PED_TEXTURE_LOD source_edge=2048 edge=%u source_bytes=%u reduced_bytes=%u",
+            rio_lod_u32(plan.header+16),size,plan.output_size);
+#endif
     *output_size = plan.output_size;
     return data;
 #else

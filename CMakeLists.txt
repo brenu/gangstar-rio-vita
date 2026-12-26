@@ -189,6 +189,20 @@ endif()
 add_definitions(-DGANGSTAR_TEXTURE_LOD_EDGE=${GANGSTAR_TEXTURE_LOD_EDGE})
 option(GANGSTAR_SMALL_LIGHTMAPS "Use retained lower DDS mips for verified large world lightmaps" OFF)
 option(GANGSTAR_CAR_TEXTURE_LOD "Use existing 1024 mips for eight cop/basic-car textures, including worker loads" ${GANGSTAR_SMALL_LIGHTMAPS})
+set(GANGSTAR_PEDESTRIAN_TEXTURE_EDGE "512" CACHE STRING "Pedestrian DDS source edge: engine skips its top mip, so 512 source becomes 256 GPU")
+option(GANGSTAR_PEDESTRIAN_NEAR_MIPS "Use biased trilinear mips only for the 512 pedestrian atlas" OFF)
+if (GANGSTAR_PEDESTRIAN_NEAR_MIPS)
+  add_definitions(-DGANGSTAR_PEDESTRIAN_NEAR_MIPS)
+endif()
+if (NOT GANGSTAR_PEDESTRIAN_TEXTURE_EDGE MATCHES "^(0|256|512|1024)$")
+  message(FATAL_ERROR "GANGSTAR_PEDESTRIAN_TEXTURE_EDGE must be 0, 256, 512 or 1024")
+endif()
+if (NOT GANGSTAR_PEDESTRIAN_TEXTURE_EDGE STREQUAL "0")
+  if (NOT GANGSTAR_SMALL_LIGHTMAPS)
+    message(FATAL_ERROR "Pedestrian texture mip selection requires source reduction")
+  endif()
+  add_definitions(-DGANGSTAR_PEDESTRIAN_TEXTURE_EDGE=${GANGSTAR_PEDESTRIAN_TEXTURE_EDGE})
+endif()
 option(GANGSTAR_NATIVE_STARTUP_PROFILE "Time verified native script-loading methods" OFF)
 option(GANGSTAR_DETAILED_RENDER_PROFILE "Enable detailed native renderer and GL timing hooks" OFF)
 if(GANGSTAR_DETAILED_RENDER_PROFILE)
@@ -309,6 +323,21 @@ if (GANGSTAR_TEXTURE_HOT_PRELOAD AND GANGSTAR_TEXTURE_HOT_CACHE)
   add_definitions(-DGANGSTAR_TEXTURE_HOT_PRELOAD)
 endif()
 option(GANGSTAR_GPU_SKINNING "Add GPU-skinning inputs to the character shaders so the engine skins them on the GPU" OFF)
+option(GANGSTAR_SCENE_TRANSFORM "Build scene local transforms directly without temporary matrices" OFF)
+option(GANGSTAR_UDIV_VFP "Use exact double division for the Android uint32 quotient helper" OFF)
+option(GANGSTAR_UDIVMOD_VFP "Also replace the combined unsigned quotient/remainder helper" OFF)
+if (GANGSTAR_UDIVMOD_VFP)
+  if (NOT GANGSTAR_UDIV_VFP)
+    message(FATAL_ERROR "Combined quotient/remainder requires GANGSTAR_UDIV_VFP")
+  endif()
+  add_definitions(-DGANGSTAR_UDIVMOD_VFP)
+endif()
+if (GANGSTAR_UDIV_VFP)
+  add_definitions(-DGANGSTAR_UDIV_VFP)
+endif()
+if (GANGSTAR_SCENE_TRANSFORM)
+  add_definitions(-DGANGSTAR_SCENE_TRANSFORM)
+endif()
 if (GANGSTAR_GPU_SKINNING)
   add_definitions(-DGANGSTAR_GPU_SKINNING)
 endif()
@@ -318,6 +347,10 @@ if (GANGSTAR_ATLAS_STREAMING)
     message(FATAL_ERROR "GANGSTAR_ATLAS_STREAMING requires GANGSTAR_TEXTURE_HOT_CACHE")
   endif()
   add_definitions(-DGANGSTAR_ATLAS_STREAMING)
+endif()
+option(GANGSTAR_LOD_REPORT "Log the phone profiles' LOD overrides and the object LOD table once (diagnostic)" OFF)
+if (GANGSTAR_LOD_REPORT)
+  add_definitions(-DGANGSTAR_LOD_REPORT)
 endif()
 option(GANGSTAR_RELEASE_PERF_LOG "Release builds log one FPS line every 5 seconds (RIO_PERF_RELEASE)" OFF)
 if (GANGSTAR_RELEASE_PERF_LOG)
@@ -469,11 +502,14 @@ set(SOURCES
     source/gangstar_archive_io.c
     source/gangstar_render_sample.c
     source/gangstar_texture_lod.c
+    source/gangstar_pedestrian_mips.c
     source/gangstar_texture_hot.c
     source/gangstar_memory_relief.c
     source/gangstar_lightmap_pool.c
     source/gangstar_spawn_gc.c
     source/gangstar_matrix.c
+    source/gangstar_scene_transform.c
+    source/gangstar_udiv_vfp.c
     source/gangstar_vertex_xform.c
     source/gangstar_morph_neon.c
     source/gangstar_atomics.c
@@ -489,6 +525,13 @@ set(SOURCES
     source/gangstar_gpu_skin_batch.c
     source/gangstar_atlas_stream.c
     source/gangstar_height_memo.c
+    source/gangstar_sky_timing.c
+    source/gangstar_func_timing.c
+    source/gangstar_skin_neon.c
+    source/gangstar_fork.c
+    source/gangstar_pose_split.c
+    source/gangstar_object_collect.c
+    source/gangstar_physics_walk.c
     source/gangstar_script_census.c
     source/gangstar_spill_pool.c
     source/gangstar_asset_perf.c
@@ -649,7 +692,80 @@ option(GANGSTAR_VERTEX_RANGE_COPY "Trim unused client vertex prefixes in indexed
 if(GANGSTAR_VERTEX_RANGE_COPY)
   string(APPEND VITAGL_MAKE_FLAGS " RIO_VERTEX_RANGE_COPY=1")
 endif()
+option(GANGSTAR_SKY_TIMING "Diagnostic: log the release cost of the sky render and batch vertex bakes" OFF)
+if (GANGSTAR_SKY_TIMING)
+  add_definitions(-DGANGSTAR_SKY_TIMING)
+endif()
+option(GANGSTAR_FUNC_TIMING "Diagnostic: log the release cost of the main engine functions" OFF)
+if (GANGSTAR_FUNC_TIMING)
+  add_definitions(-DGANGSTAR_FUNC_TIMING)
+endif()
+set(GANGSTAR_FUNC_TIMING_ZOOM "" CACHE STRING "Time one step closely instead: 1 or 2 object collection, 3 physics")
+if (GANGSTAR_FUNC_TIMING_ZOOM)
+  add_definitions(-DGANGSTAR_FUNC_TIMING_ZOOM=${GANGSTAR_FUNC_TIMING_ZOOM})
+endif()
+option(GANGSTAR_SKIN_SPLIT "Run the engine's software skinning loops split across cores, with identical output" OFF)
+option(GANGSTAR_NEON_SKIN_VERIFY "Diagnostic: let the engine skin, and compare the split result with it" OFF)
+if (GANGSTAR_NEON_SKIN_VERIFY AND NOT GANGSTAR_SKIN_SPLIT)
+  message(FATAL_ERROR "GANGSTAR_NEON_SKIN_VERIFY needs GANGSTAR_SKIN_SPLIT")
+endif()
+if (GANGSTAR_SKIN_SPLIT)
+  add_definitions(-DGANGSTAR_NEON_SKIN -DGANGSTAR_SKIN_SPLIT)
+endif()
+if (GANGSTAR_NEON_SKIN_VERIFY)
+  add_definitions(-DGANGSTAR_NEON_SKIN_VERIFY)
+endif()
+option(GANGSTAR_POSE_SPLIT "Blend and write character poses split across cores, with the engine's own math" OFF)
+option(GANGSTAR_POSE_SPLIT_VERIFY "Diagnostic: also run the engine's loop and compare the split result with it" OFF)
+if (GANGSTAR_POSE_SPLIT_VERIFY AND NOT GANGSTAR_POSE_SPLIT)
+  message(FATAL_ERROR "GANGSTAR_POSE_SPLIT_VERIFY needs GANGSTAR_POSE_SPLIT")
+endif()
+if (GANGSTAR_POSE_SPLIT)
+  add_definitions(-DGANGSTAR_POSE_SPLIT)
+endif()
+if (GANGSTAR_POSE_SPLIT_VERIFY)
+  add_definitions(-DGANGSTAR_POSE_SPLIT_VERIFY)
+endif()
+option(GANGSTAR_OBJECT_COLLECT "Collect the objects to draw with cheaper walks and lookups, in the same order" OFF)
+option(GANGSTAR_OBJECT_COLLECT_VERIFY "Diagnostic: let the engine collect the objects, and compare with it" OFF)
+if (GANGSTAR_OBJECT_COLLECT_VERIFY AND NOT GANGSTAR_OBJECT_COLLECT)
+  message(FATAL_ERROR "GANGSTAR_OBJECT_COLLECT_VERIFY needs GANGSTAR_OBJECT_COLLECT")
+endif()
+if (GANGSTAR_OBJECT_COLLECT)
+  add_definitions(-DGANGSTAR_OBJECT_COLLECT)
+endif()
+if (GANGSTAR_OBJECT_COLLECT_VERIFY)
+  add_definitions(-DGANGSTAR_OBJECT_COLLECT_VERIFY)
+endif()
+option(GANGSTAR_PHYSICS_WALK "Walk the physics lists with early memory fetches, with the same decisions" OFF)
+option(GANGSTAR_PHYSICS_WALK_VERIFY "Diagnostic: let the engine walk the physics lists, and compare with it" OFF)
+if (GANGSTAR_PHYSICS_WALK_VERIFY AND NOT GANGSTAR_PHYSICS_WALK)
+  message(FATAL_ERROR "GANGSTAR_PHYSICS_WALK_VERIFY needs GANGSTAR_PHYSICS_WALK")
+endif()
+if (GANGSTAR_PHYSICS_WALK)
+  add_definitions(-DGANGSTAR_PHYSICS_WALK)
+endif()
+option(GANGSTAR_PHYSICS_WALK_COMPARE "Diagnostic: alternate with the engine's walks and log the time of both" OFF)
+if (GANGSTAR_PHYSICS_WALK_COMPARE)
+  if (GANGSTAR_PHYSICS_WALK_VERIFY OR NOT GANGSTAR_PHYSICS_WALK)
+    message(FATAL_ERROR "GANGSTAR_PHYSICS_WALK_COMPARE needs GANGSTAR_PHYSICS_WALK, without VERIFY")
+  endif()
+  add_definitions(-DGANGSTAR_PHYSICS_WALK_COMPARE)
+endif()
+if (GANGSTAR_PHYSICS_WALK_VERIFY)
+  add_definitions(-DGANGSTAR_PHYSICS_WALK_VERIFY)
+endif()
+set_source_files_properties(source/gangstar_physics_walk.c PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+set_source_files_properties(source/gangstar_skin_neon.c PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+option(GANGSTAR_VITAGL_INDEX_COPY_MAX "Copy client 16-bit indices and find their maximum in one pass" OFF)
+if (GANGSTAR_VITAGL_INDEX_COPY_MAX)
+  string(APPEND VITAGL_MAKE_FLAGS " RIO_INDEX_COPY_MAX=1")
+  add_definitions(-DGANGSTAR_VITAGL_INDEX_COPY_MAX)
+endif()
 string(APPEND VITAGL_MAKE_FLAGS " SAFE_DRAW=1")
+if (GANGSTAR_PEDESTRIAN_NEAR_MIPS)
+  string(APPEND VITAGL_MAKE_FLAGS " RIO_NEAR_MIPS=1")
+endif()
 # This revision's GC worker advances the producer's global queue/index. Running
 # it concurrently with draw uploads can overwrite retirement entries. Collect
 # on the render thread, preserving the existing four-frame retirement delay.

@@ -21,13 +21,15 @@ typedef uintptr_t (*NativeCall)(uintptr_t,uintptr_t,uintptr_t,uintptr_t);
 static struct {NativeCall original;} probes[108];
 static int main_thread=1,called;
 static unsigned reuse_frame;
+static unsigned near_calls;
+void gangstar_pedestrian_mips_uploaded(uintptr_t p){assert(p);++near_calls;}
 static struct {uintptr_t text_base;} so_mod;
 static const char *scope;
 static int gangstar_wait_is_main(void){return main_thread;}
 static const char *gangstar_texture_upload_scope(const char *name){const char *old=scope;scope=name;return old;}
 static uintptr_t original(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d){
  assert(a && b==1 && c==2 && d==3);++called;
-#if defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD)
+#if defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD) && !defined(GANGSTAR_PEDESTRIAN_NEAR_MIPS)
  if(main_thread){const char *name;memcpy(&name,(const char *)a+8,sizeof(name));assert(scope==(name && strnlen(name,192)<192?name:NULL));}
 #endif
  return 0x12345678;
@@ -41,15 +43,20 @@ int main(void){
  main_thread=1;char oversized[193];memset(oversized,'x',sizeof(oversized));name=oversized;memcpy(texture+8,&name,sizeof(name));
  assert(texture_upload_context((uintptr_t)texture,1,2,3)==0x12345678 && scope==outer);
  name=NULL;memcpy(texture+8,&name,sizeof(name));assert(texture_upload_context((uintptr_t)texture,1,2,3)==0x12345678 && scope==outer);
-#if defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD)
+#if defined(GANGSTAR_PEDESTRIAN_NEAR_MIPS) || (defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD))
  assert(native_probe_needed(PHASE_BASE+60));
 #else
  assert(!native_probe_needed(PHASE_BASE+60));
 #endif
+#ifdef GANGSTAR_PEDESTRIAN_NEAR_MIPS
+ assert(near_calls==4);
+#else
+ assert(!near_calls);
+#endif
 }
 '''
 p=Path('work/tests/texture_upload_context.c');p.parent.mkdir(parents=True,exist_ok=True);p.write_text(code)
-for flags in ([],['-DGANGSTAR_UPLOAD_STAGES'],['-DGANGSTAR_UPLOAD_STAGES','-DGANGSTAR_RELEASE_BUILD']):
+for flags in ([],['-DGANGSTAR_UPLOAD_STAGES'],['-DGANGSTAR_UPLOAD_STAGES','-DGANGSTAR_RELEASE_BUILD'],['-DGANGSTAR_PEDESTRIAN_NEAR_MIPS'],['-DGANGSTAR_PEDESTRIAN_NEAR_MIPS','-DGANGSTAR_RELEASE_BUILD']):
     subprocess.run(['cc','-std=c11','-D_POSIX_C_SOURCE=200809L','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-fsanitize=address,undefined','-fno-omit-frame-pointer',*flags,str(p),'-o','work/tests/texture_upload_context'],check=True)
     subprocess.run(['work/tests/texture_upload_context'],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0','UBSAN_OPTIONS':'halt_on_error=1'})
 print('Texture upload identity: native prologue/string offsets verified; actual forwarding, borrowed scope, worker/null/oversized-name handling and Release exclusion passed (ASan/UBSan)')

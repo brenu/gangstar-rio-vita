@@ -3,7 +3,20 @@ set -euo pipefail
 GANGSTAR_TEST_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$GANGSTAR_TEST_ROOT"
 python3 tools/test_build_profile.py
+python3 tools/test_spawn_fps.py
+python3 tools/test_vita_ped_mip_ab.py
 mkdir -p work/tests
+cc -std=c11 -O2 -Wall -Wextra -Werror tools/test_gangstar_near_mips.c -o work/tests/near_mips
+work/tests/near_mips
+mkdir -p work/tests
+cc -std=gnu11 -O2 -frounding-math -Wall -Wextra -Werror -pthread tools/test_gangstar_udiv_vfp.c -o work/tests/gangstar_udiv_vfp -lm
+work/tests/gangstar_udiv_vfp
+cc -std=gnu11 -O2 -ffp-contract=off -Wall -Wextra -Werror tools/test_gangstar_scene_transform.c -o work/tests/gangstar_scene_transform
+work/tests/gangstar_scene_transform
+for pedestrian_edge in 0 256 512 1024; do
+  cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unused-result -DGANGSTAR_SMALL_LIGHTMAPS -DGANGSTAR_PEDESTRIAN_TEXTURE_EDGE=$pedestrian_edge -Wl,--wrap=open -Wl,--wrap=fstat -I source -pthread tools/test_gangstar_pedestrian_texture.c -o work/tests/pedestrian_texture
+  work/tests/pedestrian_texture
+done
 cc -std=c11 -O2 -Wall -Wextra -Werror -Isource tools/test_gangstar_texture_fault.c -o work/tests/texture_fault
 work/tests/texture_fault
 python3 tools/test_gangstar_save_identity.py
@@ -68,6 +81,7 @@ python3 tools/test_gangstar_gc_census.py
 python3 tools/test_gangstar_gc_extent.py
 python3 tools/test_gangstar_texture_alloc_census.py
 python3 tools/test_gangstar_texture_upload_context.py
+python3 tools/test_gangstar_pedestrian_mips.py
 python3 tools/test_gangstar_car_stream.py
 python3 tools/test_gangstar_car_reader.py
 for car_flags in '' '-DGANGSTAR_CAR_TEXTURE_LOD'; do
@@ -275,3 +289,11 @@ cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unu
 cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Wno-unused-result -I source tools/test_gangstar_gpu_skin_batch.c -o work/tests/gangstar_gpu_skin_batch
 work/tests/gangstar_gpu_skin_batch
 work/tests/gangstar_gpu_skin_lit
+cc -std=gnu11 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -DGANGSTAR_FORK_HOST_TEST -I source -pthread tools/test_gangstar_skin_split.c source/gangstar_fork.c source/gangstar_skin_neon.c -o work/tests/skin_split_tsan
+work/tests/skin_split_tsan
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -DGANGSTAR_FORK_HOST_TEST -I source -pthread tools/test_gangstar_skin_split.c source/gangstar_fork.c source/gangstar_skin_neon.c -o work/tests/skin_split
+work/tests/skin_split
+cc -std=gnu11 -O1 -g -fsanitize=thread -Wall -Wextra -Werror -DGANGSTAR_FORK_HOST_TEST -I source -pthread tools/test_gangstar_pose_split.c source/gangstar_fork.c -o work/tests/pose_split
+work/tests/pose_split
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_fast_mod.c -o work/tests/fast_mod
+work/tests/fast_mod

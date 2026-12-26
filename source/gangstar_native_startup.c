@@ -27,11 +27,11 @@
 #include "gangstar_texture_lod.h"
 #ifdef GANGSTAR_TEXTURE_HOT_CACHE
 void *gangstar_texture_hot_get(int archive, uint64_t offset, uint32_t size);
+void gangstar_texture_hot_dispose(void *control);
+void gangstar_texture_hot_share(void (*original_dispose)(void *));
 #ifdef GANGSTAR_ATLAS_STREAMING
 void *gangstar_texture_hot_peek(int archive, uint64_t offset, uint32_t size);
 void gangstar_texture_hot_unuse(void *data);
-void gangstar_texture_hot_dispose(void *control);
-void gangstar_texture_hot_share(void (*original_dispose)(void *));
 void *gangstar_atlas_stream_open(int archive, uint32_t offset, uint32_t size, unsigned target_edge,
     unsigned placeholder_edge, uint32_t *length);
 int gangstar_texture_lod_cached(uint32_t offset, uint32_t size);
@@ -625,9 +625,9 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
 #endif
             OPEN_NAME(name);
             // Image-loader tasks also open these immutable entries. Only the
-            // exact car allowlist may use owned reduced readers off-thread;
+            // exact car/pedestrian allowlists may use owned reduced readers off-thread;
             // world caches remain on the frame thread.
-            if (!main && !rio_lod_car_name(name)) return probes[20].original(a,b,c,d);
+            if (!main && !rio_lod_car_name(name) && !rio_lod_pedestrian_name(name)) return probes[20].original(a,b,c,d);
             size_t n = name ? strnlen(name, 256) : 0;
             if (!(entry->extra & 0x10000) && n >= 4 && n < 256 &&
                 (!strcmp(name + n - 4, ".tga") || !strcmp(name + n - 4, ".pvr") || !strcmp(name + n - 4, ".dds"))) {
@@ -643,7 +643,7 @@ static uintptr_t probe_20(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d) {
                         // Reduced world textures: a 128x128 placeholder now, their 512 chain from
                         // the streaming worker (a cached reduction still takes the path below).
                         if (main && make_memory_file && archive == 0 && rio_lod_replace_source(name) &&
-                            !rio_lod_car_name(name) && !gangstar_texture_lod_cached(entry->offset, entry->size)) {
+                            !rio_lod_car_name(name) && !rio_lod_pedestrian_name(name) && !gangstar_texture_lod_cached(entry->offset, entry->size)) {
                             uint32_t placeholder_length = 0;
                             void *placeholder = gangstar_atlas_stream_open(archive, entry->offset, entry->size,
                                 GANGSTAR_TEXTURE_LOD_EDGE, 128, &placeholder_length);
@@ -1673,7 +1673,7 @@ static uintptr_t sequential_id_call(NativeCall original,uintptr_t a,uintptr_t b,
 }
 static int native_probe_needed(unsigned i) {
  if(i==PHASE_BASE+60) {
-#if defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD)
+#if defined(GANGSTAR_PEDESTRIAN_NEAR_MIPS) || (defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD))
   return 1;
 #else
   return 0;
@@ -1868,6 +1868,17 @@ static uintptr_t stream_queued_highres(uintptr_t texture,uintptr_t alpha,uintptr
  return probes[PHASE_BASE+57].original(texture,alpha,c,d);
 }
 static uintptr_t texture_upload_context(uintptr_t texture,uintptr_t flag,uintptr_t c,uintptr_t d) {
+#ifdef GANGSTAR_PEDESTRIAN_NEAR_MIPS
+ // The native upload has completed and assigned the GL name. No binding or
+ // sampler mutation, and no borrowed identity survives this call.
+ uintptr_t near_result=probes[PHASE_BASE+60].original(texture,flag,c,d);
+ void gangstar_pedestrian_mips_uploaded(uintptr_t);
+ // GL texture uploads can precede the first performance frame (which is
+ // when gangstar_wait_is_main learns its ID). The original owns/serializes
+ // this texture; the callback only tags its validated slot, without GL calls.
+ gangstar_pedestrian_mips_uploaded(texture);
+ return near_result;
+#else
 #if defined(GANGSTAR_UPLOAD_STAGES) && !defined(GANGSTAR_RELEASE_BUILD)
  uintptr_t upload_caller=(uintptr_t)__builtin_return_address(0);
  if(texture && gangstar_wait_is_main()) {
@@ -1891,6 +1902,7 @@ static uintptr_t texture_upload_context(uintptr_t texture,uintptr_t flag,uintptr
  }
 #endif
  return probes[PHASE_BASE+60].original(texture,flag,c,d);
+#endif
 }
 // Only the verified CStreamTexture constructor call sites may defer DDS data.
 // Each native mapped reader keeps its original size/header and its own buffer.

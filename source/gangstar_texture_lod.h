@@ -76,12 +76,28 @@ static inline int rio_lod_car_name(const char *name) {
 #endif
     return 0;
 }
+static inline int rio_lod_pedestrian_name(const char *name) {
+#if defined(GANGSTAR_PEDESTRIAN_TEXTURE_EDGE) && GANGSTAR_PEDESTRIAN_TEXTURE_EDGE > 0
+    if (!name) return 0;
+    if (!strncmp(name,"./",2)) name+=2;
+    else if (!strncmp(name,"_packetc/",9) || !strncmp(name,"_packEtc/",9)) name+=9;
+    return !strcmp(name,"char_pedestrians.tga");
+#else
+    (void)name; return 0;
+#endif
+}
 static inline int rio_lod_name(const char *name) {
     if (!name || strnlen(name, 256) == 256) return 0;
     if (rio_lod_car_name(name)) return 1;
+    if (rio_lod_pedestrian_name(name)) return 1;
     if (rio_lod_lightmap_name(name)) return 1;
     const char *base = strrchr(name, '/'); base = base ? base + 1 : name;
 #ifdef GANGSTAR_WORLD_TEXTURE_LOD
+    // The low-detail city (CLowResCitySceneManager, drawn past the high-detail
+    // distance) renders untextured when its *_lowres* atlases are served
+    // reduced (hardware, 25 Dec 2026: the far Sugar Loaf had no texture until
+    // they were left out). They are only ~20 sources, so they keep the original path.
+    if (strstr(base, "_lowres")) return 0;
     size_t first=0, count=sizeof(rio_world_texture_names)/sizeof(*rio_world_texture_names);
     while (count) {
         size_t half=count/2, middle=first+half;
@@ -161,6 +177,12 @@ static inline int rio_lod_plan(const unsigned char *h,size_t size,RioTextureLod 
     return rio_lod_plan_edge(h,size,out,GANGSTAR_TEXTURE_LOD_EDGE);
 }
 static inline int rio_lod_plan_named(const unsigned char *h,size_t size,RioTextureLod *out,const char *name) {
+#if defined(GANGSTAR_PEDESTRIAN_TEXTURE_EDGE) && GANGSTAR_PEDESTRIAN_TEXTURE_EDGE > 0
+    if (rio_lod_pedestrian_name(name)) {
+        if(size<128 || rio_lod_u32(h+12)!=2048 || rio_lod_u32(h+16)!=2048)return 0;
+        return rio_lod_plan_edge(h,size,out,GANGSTAR_PEDESTRIAN_TEXTURE_EDGE);
+    }
+#endif
     if (rio_lod_car_name(name)) {
         // Only the observed full 2048 chain is changed; do not apply the world
         // 512 setting or shrink already-small variants of a matching filename.
@@ -174,10 +196,10 @@ static inline int rio_lod_plan_named(const unsigned char *h,size_t size,RioTextu
 static inline int rio_lod_original_source(const char *name) {
     return rio_lod_lightmap_name(name);
 }
-// Fixed startup preload set (243 sources). Other lightmaps remain eligible
+// Fixed startup preload set (216 sources; the low-detail city atlases are left out). Other lightmaps remain eligible
 // for demand caching without forcing all districts into memory at startup.
 static inline int rio_lod_preload_source(const char *name) {
-    if (rio_lod_car_name(name)) return 0;
+    if (rio_lod_car_name(name) || rio_lod_pedestrian_name(name)) return 0;
     if (rio_lod_replace_source(name)) return 1;
     if (!name) return 0;
     const char *base=strrchr(name,'/');base=base?base+1:name;

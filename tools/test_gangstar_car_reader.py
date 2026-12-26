@@ -26,8 +26,8 @@ static void big_open_trace(uintptr_t f,const RioPakEntry *e){(void)f;(void)e;} /
 static const char *file_name(uintptr_t p){assert(p);return path;}
 static uintptr_t original(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d){assert(b && !c && d==99);++native_calls;return a;}
 const void *gangstar_texture_original_get(int a,uint64_t b,uint32_t c,const char*d,uint32_t*e){(void)a;(void)b;(void)c;(void)d;(void)e;assert(!"No original lightmap admission");return NULL;}
-const void *gangstar_texture_lod_get(int a,uint64_t b,uint32_t c,const char*d,uint32_t*e){assert(a==0 && b==100 && c==2796344 && rio_lod_car_name(d));++reduced_calls;if(fail_read)return NULL;*e=699192;return malloc(*e);}
-static uintptr_t factory(uintptr_t a,const void *p,uint32_t n,const char*name,int owned){assert(p && n==699192 && rio_lod_car_name(name) && owned);if(!fail_factory){*(uintptr_t*)a=123;free((void*)p);}return a;}
+const void *gangstar_texture_lod_get(int a,uint64_t b,uint32_t c,const char*d,uint32_t*e){assert(a==0 && b==100 && c==2796344 && (rio_lod_car_name(d) || rio_lod_pedestrian_name(d)));++reduced_calls;if(fail_read)return NULL;*e=rio_lod_pedestrian_name(d)?174904:699192;return malloc(*e);}
+static uintptr_t factory(uintptr_t a,const void *p,uint32_t n,const char*name,int owned){assert(p && n==(rio_lod_pedestrian_name(name)?174904:699192) && (rio_lod_car_name(name) || rio_lod_pedestrian_name(name)) && owned);if(!fail_factory){*(uintptr_t*)a=123;free((void*)p);}return a;}
 ''' + wrapper + r'''
 int main(void){
  uintptr_t vt[16]={0},file=(uintptr_t)vt,out=0;unsigned char reader[64]={0};
@@ -50,10 +50,19 @@ int main(void){
 #else
  assert(!out && native_calls==1 && !reduced_calls);
 #endif
+#ifdef GANGSTAR_PEDESTRIAN_TEXTURE_EDGE
+ entry.name="_packEtc/char_pedestrians.tga";main_thread=0;out=0;
+ int before_reduced=reduced_calls,before_native=native_calls;
+ probe_20((uintptr_t)&out,(uintptr_t)reader,0,99);
+ assert(out==123 && reduced_calls==before_reduced+1 && native_calls==before_native);
+ entry.name="_packEtc/char_maincharacter.tga";out=0;
+ probe_20((uintptr_t)&out,(uintptr_t)reader,0,99);
+ assert(!out && native_calls==before_native+1 && reduced_calls==before_reduced+1);
+#endif
 }
 '''
 p=Path('work/tests/car_reader.c');p.write_text(code)
-for flags in ([],['-DGANGSTAR_CAR_TEXTURE_LOD'],['-DGANGSTAR_CAR_TEXTURE_LOD','-DGANGSTAR_UPLOAD_STAGES'],['-DGANGSTAR_CAR_TEXTURE_LOD','-DGANGSTAR_RELEASE_BUILD']):
+for flags in ([],['-DGANGSTAR_CAR_TEXTURE_LOD'],['-DGANGSTAR_CAR_TEXTURE_LOD','-DGANGSTAR_UPLOAD_STAGES'],['-DGANGSTAR_CAR_TEXTURE_LOD','-DGANGSTAR_RELEASE_BUILD'],['-DGANGSTAR_CAR_TEXTURE_LOD','-DGANGSTAR_PEDESTRIAN_TEXTURE_EDGE=512']):
  subprocess.run(['cc','-std=gnu11','-O1','-g','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-variable','-DGANGSTAR_SMALL_LIGHTMAPS','-DGANGSTAR_WORLD_TEXTURE_LOD','-DGANGSTAR_TEXTURE_LOD_EDGE=512','-fsanitize=address,undefined','-fno-omit-frame-pointer',*flags,'-Isource',str(p),'-o','work/tests/car_reader'],check=True)
  subprocess.run(['work/tests/car_reader'],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0','UBSAN_OPTIONS':'halt_on_error=1'})
 print('Car readers: actual Pak wrapper preserves owned readers on frame/worker threads; exact allowlist, original-OBB guard, failure ownership, world-worker exclusion and flag-off fallback pass (ASan/UBSan)')

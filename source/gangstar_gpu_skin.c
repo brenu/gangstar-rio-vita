@@ -5,18 +5,24 @@
  * bone-matrix uniform (BoneMatrices) and SkinWeights/SkinIndices attributes.
  * The character shaders have neither, so all skinning runs on the CPU (~3.5%
  * of the frame thread). This adds Gameloft's own skinning inputs and math to
- * the two vertex shaders that skinned meshes draw with (identified on hardware,
- * 28 Nov 2026), matched by exact source fingerprint. The engine then chooses
+ * vertex shaders that skinned meshes draw with (identified on hardware),
+ * matched by exact source fingerprint. The engine then chooses
  * its GPU-skinning path itself and uploads bones and weights.
  *
  * The lit shader is also used by a few unskinned meshes. Those draws have no
- * skin attributes; vitaGL feeds a disabled attribute as (0,0,0,1), so a zero
- * first weight selects the original, unskinned vertex. */
+ * skin attributes; vitaGL feeds a disabled attribute as (0,0,0,1), so exactly
+ * that value in both weights and indices selects the original vertex. A zero
+ * first weight alone is not enough: a skinned vertex may carry its weight in a
+ * later component.
+ *
+ * Meshes that also morph (near car bodies, faces) must stay on the CPU; see
+ * gangstar_gpu_skin_batch.c. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+int gangstar_gpu_skin_allowed = 1;   // cleared when a required engine guard is missing
 typedef struct { uint32_t fnv; const char *const *skinned; } SkinShader;
 // Attribute names each shader's skinned copy replaces (positions first).
 #ifdef GANGSTAR_GPU_SKIN_LIT
@@ -28,7 +34,11 @@ static const SkinShader shaders[] = {
     // Also drawn by unskinned meshes the engine batches (appendBatch); with skin attributes
     // declared, the batcher maps skin streams those meshes lack (IBuffer::map(null), 28 Nov 2026).
     {0xb34f8131u, lit_attributes},          // 6567F60B4EBB: Vertex/Normal/Color/texcoord0 lit shader
+    {0xfa0cd5e8u, lit_attributes},          // 0F428DE17C35: alpha-test variant
+    {0x3b1ac710u, lit_attributes},          // 093816982E65: alpha-blend variant
 #endif
+    // Vehicle variants 2fceb4b7, 12fc5d71 and 294dfc31 keep CPU skinning: near car
+    // bodies vanish with them, even with the morph guard (hardware, 26 Dec 2026).
     {0x8ea385ceu, character_attributes},    // D6B3E9149CD5: normal-mapped character shader
 };
 
@@ -53,13 +63,14 @@ static int append(char **out, size_t *used, size_t *cap, const char *text, size_
 // Returns a malloc'd skinned copy of source, or NULL when it is not one of the
 // recognised character shaders (or anything about it is unexpected).
 char *gangstar_gpu_skin_patch(const char *source, size_t bytes, size_t *patched_bytes) {
-    if (!source || bytes > (1u << 20)) return NULL;   // shader sources are a few KiB
+    if (!gangstar_gpu_skin_allowed || !source || bytes > (1u << 20)) return NULL;   // shader sources are a few KiB
     uint32_t h = fnv(source, bytes);
     const SkinShader *shader = NULL;
     for (unsigned i = 0; i < sizeof(shaders) / sizeof(*shaders); ++i) if (shaders[i].fnv == h) shader = &shaders[i];
     if (!shader) return NULL;
     // Insert before "void main", then call the skinning step first thing in main.
     const char *main_at = strstr(source, "void main()");
+    if (!main_at) main_at = strstr(source, "void main(void)");
     if (!main_at) return NULL;
     const char *body = strchr(main_at, '{');
     if (!body || (size_t)(body + 1 - source) > bytes) return NULL;
@@ -67,7 +78,7 @@ char *gangstar_gpu_skin_patch(const char *source, size_t bytes, size_t *patched_
     if (prefix > bytes) return NULL;
     char *out = NULL; size_t used = 0, cap = 0;
     if (!append(&out, &used, &cap, source, prefix)) return NULL;
-    APPEND("\n// --- GPU skinning (port, v2) ---\n"
+    APPEND("\n// --- GPU skinning (port, v3) ---\n"
            "uniform highp mat4 BoneMatrices[48];\n"
            "uniform lowp vec4 WeightMask;\n"
            "attribute mediump vec4 SkinWeights;\n"
@@ -78,16 +89,20 @@ char *gangstar_gpu_skin_patch(const char *source, size_t bytes, size_t *patched_
         APPEND(line);
     }
     APPEND("void rio_skin()\n{\n"
-           "    if (SkinWeights.x <= 0.0) {\n");
+           "    if (SkinWeights.w == 1.0 && SkinIndices.w == 1.0\n"
+           "        && dot(SkinWeights.xyz, SkinWeights.xyz) == 0.0 && dot(SkinIndices.xyz, SkinIndices.xyz) == 0.0) {\n");
     for (const char *const *a = shader->skinned; *a; ++a) {
         char line[96]; snprintf(line, sizeof(line), "        rio_%s = %s;\n", *a, *a); APPEND(line);
     }
     APPEND("        return;\n    }\n"
            "    mediump vec4 w = SkinWeights * WeightMask;\n"
-           "    highp mat4 m = w.x * BoneMatrices[int(SkinIndices.x)]\n"
-           "                 + w.y * BoneMatrices[int(SkinIndices.y)]\n"
-           "                 + w.z * BoneMatrices[int(SkinIndices.z)]\n"
-           "                 + w.w * BoneMatrices[int(SkinIndices.w)];\n");
+           // Components a mesh does not provide default to (0,0,0,1): an unused
+           // index must not select a bone that was never uploaded.
+           "    mediump vec4 bone = SkinIndices * WeightMask;\n"
+           "    highp mat4 m = w.x * BoneMatrices[int(bone.x)]\n"
+           "                 + w.y * BoneMatrices[int(bone.y)]\n"
+           "                 + w.z * BoneMatrices[int(bone.z)]\n"
+           "                 + w.w * BoneMatrices[int(bone.w)];\n");
     for (const char *const *a = shader->skinned; *a; ++a) {
         char line[128];
         if (a == shader->skinned) snprintf(line, sizeof(line), "    rio_%s = vec4((m * vec4(%s.xyz, 1.0)).xyz, 1.0);\n", *a, *a);

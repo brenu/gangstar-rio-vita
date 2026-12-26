@@ -70,7 +70,9 @@ int main(int argc, char **argv) {
     assert(rio_lod_lightmap_members(rio_lod_lightmap_family("interior_bank_lightmap00.tga"))==3);
     assert(rio_lod_lightmap_family("interior_bank_lightmap02.tga")==-1);
     for (unsigned i=0;i<sizeof(rio_world_texture_names)/sizeof(*rio_world_texture_names);++i) {
-        assert(rio_lod_name(rio_world_texture_names[i]));
+        if (strstr(rio_world_texture_names[i], "_lowres") && !rio_lod_lightmap_name(rio_world_texture_names[i]))
+            assert(!rio_lod_name(rio_world_texture_names[i]));   // low-detail city atlases keep the original path
+        else assert(rio_lod_name(rio_world_texture_names[i]));
         if(i)assert(strcmp(rio_world_texture_names[i-1],rio_world_texture_names[i])<0);
     }
     for(unsigned family=0;family<RIO_WORLD_LIGHTMAP_FAMILIES;++family)
@@ -107,7 +109,7 @@ int main(int argc, char **argv) {
         if (rio_lod_original_source(name)) { source_budget+=2796344; ++originals; }
         else if (rio_lod_replace_source(name)) source_budget+=rio_world_texture_bytes[i];
     }
-    assert(originals==4 && preloaded==243 && source_budget==52725304);
+    assert(originals==4 && preloaded==216 && source_budget==48002896);   // 27 low-detail city atlases left out
     assert(source_budget < 64u*1024u*1024u);
     assert(sizeof(rio_lod_supplemental_sources)/sizeof(*rio_lod_supplemental_sources)==4);
     assert(!strcmp(rio_lod_supplemental_sources[3],"airport_lightmap00.tga"));

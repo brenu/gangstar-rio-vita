@@ -24,6 +24,11 @@ int main(void) {
     assert(gangstar_gpu_skin_batch_mask(map, target, shader) == shader);
     assert(gangstar_gpu_skin_batch_mask(map, target, 0x00000006u) == 0x00000006u);
     assert(gangstar_gpu_skin_batch_mask(NULL, target, shader) == shader && gangstar_gpu_skin_batch_mask(map, 0, shader) == shader);
+    // Morphing source meshes (type 1) fall back to CPU skinning; plain ones keep the GPU.
+    assert(gangstar_gpu_skin_technique(1, 0x100, 0x100, 0x200) == 0x200);
+    assert(gangstar_gpu_skin_technique(0, 0x100, 0x100, 0x200) == 0x100);
+    assert(gangstar_gpu_skin_technique(1, 0x200, 0x100, 0x200) == 0x200);
+    assert(gangstar_gpu_skin_technique(1, 0x100, 0x100, 0) == 0x100);
     printf("GPU skin batching guard: skin attributes dropped only for empty target slots\n");
     return 0;
 }

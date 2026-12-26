@@ -366,8 +366,22 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
         if (fetched <= GLQ_SMALL_DRAW_BYTES)
             for (unsigned k = 0; k < nreused; ++k) spans[nspans++] = reused[k];
     }
+    // Interleaved streams share bytes: copy each merged range once, at its
+    // original alignment modulo 16, and point every attribute into it.
+    uintptr_t glo[GLQ_MAX_ATTRIBS], ghi[GLQ_MAX_ATTRIBS]; unsigned group_of[GLQ_MAX_ATTRIBS], ngroups = 0;
+    for (unsigned k = 0; k < nspans; ++k) { glo[ngroups] = spans[k].begin; ghi[ngroups++] = spans[k].end; }
+    for (unsigned a = 0; a < ngroups; ++a)
+        for (unsigned b = a + 1; b < ngroups;)
+            if (glo[b] <= ghi[a] && glo[a] <= ghi[b]) {
+                if (glo[b] < glo[a]) glo[a] = glo[b];
+                if (ghi[b] > ghi[a]) ghi[a] = ghi[b];
+                glo[b] = glo[--ngroups]; ghi[b] = ghi[ngroups]; b = a + 1;
+            } else ++b;
+    for (unsigned k = 0; k < nspans; ++k)
+        for (unsigned g = 0; g < ngroups; ++g)
+            if (spans[k].begin >= glo[g] && spans[k].end <= ghi[g]) { group_of[k] = g; break; }
     uint32_t copy_bytes = 0;
-    for (unsigned s = 0; s < nspans; ++s) copy_bytes += align8((uint32_t)(spans[s].end - spans[s].begin));
+    for (unsigned g = 0; g < ngroups; ++g) copy_bytes += 16 + align8((uint32_t)(ghi[g] - glo[g]));
     uint32_t remap_bytes = align8(nspans * sizeof(Remap));
     Record *r = reserve(sizeof(Record) + remap_bytes + align8(index_bytes) + copy_bytes);
     r->kind = KIND_DRAW; r->fn = fn; memcpy(r->args, args, nargs * sizeof(Word));
@@ -379,15 +393,21 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
         r->data_arg = (int16_t)index_arg; r->data_offset = cursor;
         cursor += align8(index_bytes);
     }
-    Remap *remap = (Remap *)(base + sizeof(Record));
-    for (unsigned s = 0; s < nspans; ++s) {
-        unsigned i = spans[s].attrib;
-        uint32_t bytes = (uint32_t)(spans[s].end - spans[s].begin);
-        memcpy(base + cursor, (const void *)spans[s].begin, bytes);
-        remap[s] = (Remap){(uint8_t)i, shadow.attrib[i].size, shadow.attrib[i].normalized, 0, shadow.attrib[i].type,
-            shadow.attrib[i].stride, shadow.attrib[i].pointer, (int32_t)cursor};
-        cursor += align8(bytes);
+    uint32_t group_at[GLQ_MAX_ATTRIBS];
+    for (unsigned g = 0; g < ngroups; ++g) {
+        uintptr_t at = (uintptr_t)(base + cursor);
+        at += (glo[g] - at) & 15u;                 // same address modulo 16 as the source
+        uint32_t bytes = (uint32_t)(ghi[g] - glo[g]);
+        memcpy((void *)at, (const void *)glo[g], bytes);
+        group_at[g] = (uint32_t)(at - (uintptr_t)base);
+        cursor = group_at[g] + align8(bytes);
         stats.copied_bytes += bytes;
+    }
+    Remap *remap = (Remap *)(base + sizeof(Record));
+    for (unsigned k = 0; k < nspans; ++k) {
+        unsigned i = spans[k].attrib, g = group_of[k];
+        remap[k] = (Remap){(uint8_t)i, shadow.attrib[i].size, shadow.attrib[i].normalized, 0, shadow.attrib[i].type,
+            shadow.attrib[i].stride, shadow.attrib[i].pointer, (int32_t)(group_at[g] + (uint32_t)(spans[k].begin - glo[g]))};
     }
     ++stats.draws;
     commit(r);

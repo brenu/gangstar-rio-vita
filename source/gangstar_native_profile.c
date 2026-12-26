@@ -194,7 +194,11 @@ void gangstar_native_profile_frame(unsigned frame_number, uint64_t frame_us) {
         window[i].incl += frame[i].incl; window[i].self += frame[i].self; window[i].calls += frame[i].calls;
         life[i].incl += frame[i].incl; life[i].calls += frame[i].calls;
         // Very frequent, cheap functions only add overhead: stop timing them.
+#ifndef GANGSTAR_PROF_KEEP_ALL
         if (!disabled[i] && life[i].calls >= 3000 && life[i].incl / life[i].calls < 40) {
+#else
+        if (0) {
+#endif
             disabled[i] = 1; ++disabled_count;
         }
         frame[i].self = frame[i].incl = 0; frame[i].calls = 0;

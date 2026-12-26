@@ -17,6 +17,9 @@
 #include <psp2/kernel/processmgr.h>
 #include <stdlib.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/power.h>
+#include <vitaGL.h>
 #include <psp2/io/stat.h>
 #include <stdio.h>
 #include <malloc.h>
@@ -30,6 +33,7 @@
 #include "gangstar_native_perf.h"
 #include "gangstar_shader_warmup.h"
 #include "gangstar_native_profile.h"
+#include "gangstar_render_sample.h"
 #include "gangstar_device_model.h"
 
 // The Vita thread reproduces the Activity and GLSurfaceView lifecycle.
@@ -204,6 +208,13 @@ static int gangstar_main(void) {
     state_changed(&jni, game_class, JNI_TRUE);
     resize(&jni, game_class, 960, 544);
     l_info("Entering Gangstar frame loop");
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+    void *(*perf_state_machine)(void) = (void *)so_symbol(&so_mod, "_ZN12StateMachine11getInstanceEv");
+    int (*perf_is_gameplay)(void *) = (void *)so_symbol(&so_mod, "_ZN12StateMachine7isStateI9GS3DStuffEEbv");
+    l_warn("RIO_PERF_CLOCK arm_mhz=%d bus_mhz=%d gpu_mhz=%d xbar_mhz=%d",
+        scePowerGetArmClockFrequency(), scePowerGetBusClockFrequency(),
+        scePowerGetGpuClockFrequency(), scePowerGetGpuXbarClockFrequency());
+#endif
 #ifndef GANGSTAR_RELEASE_BUILD
     GangstarPerfWindow performance = {0};
     struct { unsigned frame; uint64_t total, read, upload, cache, etc_free, etc_alloc, etc_swizzle, etc_setup; unsigned etc_calls, etc_reserved, etc_reused, etc_fallback, etc_migrated, etc_no_room, upload_width, upload_height;
@@ -236,6 +247,9 @@ static int gangstar_main(void) {
 #ifdef GANGSTAR_SCRIPT_PACING
         { void gangstar_script_pace_frame(unsigned); gangstar_script_pace_frame(frame); }
 #endif
+#ifdef GANGSTAR_LOD_REPORT
+        { void gangstar_lod_report(unsigned); gangstar_lod_report(frame); }
+#endif
         gangstar_native_startup_frame();
         gangstar_native_reuse_frame(frame);
         gangstar_archive_frame(frame);
@@ -262,24 +276,79 @@ static int gangstar_main(void) {
 #ifndef GANGSTAR_RELEASE_BUILD
         uint64_t swap_begin = sceKernelGetProcessTimeWide();
 #endif
+#if defined(GANGSTAR_RELEASE_PERF_LOG)
+        uint64_t perf_swap_begin = sceKernelGetProcessTimeWide();
+#endif
         gl_swap();
-#if defined(GANGSTAR_RELEASE_BUILD) && defined(GANGSTAR_RELEASE_PERF_LOG)
+#if defined(GANGSTAR_RELEASE_PERF_LOG)
         {   // Release FPS only: one line per 5 s, so release can be measured on its own.
-            static uint64_t window_begin, last_end, worst;
-            static unsigned frames, over50, over100;
+            static uint64_t window_begin, last_end, worst, swap_total;
+            static unsigned frames, over50, over100, gameplay_frames;
             uint64_t now = sceKernelGetProcessTimeWide();
+            // Time blocked in vglSwapBuffers: waiting for the GPU to finish the
+            // previous frame and for vblank. The rest of the frame is CPU work.
+            swap_total += now - perf_swap_begin;
             if (last_end) {
                 uint64_t d = now - last_end;
                 if (d > worst) worst = d;
                 over50 += d > 50000; over100 += d > 100000; ++frames;
+                if (perf_state_machine && perf_is_gameplay && perf_is_gameplay(perf_state_machine())) ++gameplay_frames;
             } else window_begin = now;
             last_end = now;
             if (now - window_begin >= 5000000 && frames) {
                 uint64_t span = now - window_begin;
                 unsigned fps10 = (unsigned)((uint64_t)frames * 10000000u / span);
-                l_warn("RIO_PERF_RELEASE frames=%u fps=%u.%u frame_us=%u worst_us=%u over50ms=%u over100ms=%u",
-                    frames, fps10 / 10, fps10 % 10, (unsigned)(span / frames), (unsigned)worst, over50, over100);
-                window_begin = now; frames = over50 = over100 = 0; worst = 0;
+                // Memory, for leak hunting: newlib heap (in use / free inside it), the kernel's
+                // free user RAM, and vitaGL's free GPU (CDRAM) and RAM pools, in KiB.
+                struct mallinfo heap = mallinfo();
+                SceKernelFreeMemorySizeInfo kernel = {.size = sizeof(kernel)};
+                sceKernelGetFreeMemorySize(&kernel);
+                l_warn("RIO_PERF_RELEASE frames=%u fps=%u.%u frame_us=%u worst_us=%u over50ms=%u over100ms=%u "
+                    "swap_us=%u heap_used_k=%u heap_free_k=%u user_free_k=%u vram_free_k=%u vglram_free_k=%u gameplay_frames=%u arm_mhz=%d",
+                    frames, fps10 / 10, fps10 % 10, (unsigned)(span / frames), (unsigned)worst, over50, over100,
+                    (unsigned)(swap_total / frames),
+                    (unsigned)heap.uordblks / 1024, (unsigned)heap.fordblks / 1024, kernel.size_user / 1024,
+                    (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024), (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024), gameplay_frames,
+                    scePowerGetArmClockFrequency());
+                { void gangstar_thread_census_report(unsigned); gangstar_thread_census_report(frames); }
+#ifdef GANGSTAR_PHYSICS_WALK
+                { void gangstar_physics_walk_report(unsigned); gangstar_physics_walk_report(frames); }
+#endif
+#ifdef GANGSTAR_OBJECT_COLLECT
+                { void gangstar_object_collect_report(unsigned); gangstar_object_collect_report(frames); }
+#endif
+#ifdef GANGSTAR_POSE_SPLIT
+                { void gangstar_pose_split_report(unsigned); gangstar_pose_split_report(frames); }
+#endif
+#ifdef GANGSTAR_NEON_SKIN
+                { void gangstar_skin_neon_report(unsigned); gangstar_skin_neon_report(frames); }
+#endif
+#ifdef GANGSTAR_FUNC_TIMING
+                { void gangstar_func_timing_report(unsigned); gangstar_func_timing_report(frames); }
+#endif
+#ifdef GANGSTAR_SKY_TIMING
+                { void gangstar_sky_timing_report(unsigned); gangstar_sky_timing_report(frames); }
+#endif
+#ifdef GANGSTAR_DETAILED_RENDER_PROFILE
+                gangstar_render_report();
+#endif
+#ifdef GANGSTAR_PEDESTRIAN_NEAR_MIPS
+                { void gangstar_pedestrian_mips_report(void); gangstar_pedestrian_mips_report(); }
+#endif
+                {   // The game thread itself.
+                    static uint64_t main_clocks; static uint32_t main_preempts; static SceUID main_id;
+                    if (!main_id) main_id = sceKernelGetThreadId();
+                    SceKernelThreadInfo info = {.size = sizeof(info)};
+                    if (sceKernelGetThreadInfo(main_id, &info) >= 0) {
+                        uint32_t p = info.threadPreemptCount + info.intrPreemptCount;
+                        if (main_clocks)
+                            l_warn("RIO_THREAD_CPU name=game prio=%d mask=0x%x cpu=%d run_us_per_frame=%u preempts=%u",
+                                info.currentPriority, info.currentCpuAffinityMask, info.lastExecutedCpuId,
+                                (unsigned)((info.runClocks - main_clocks) / frames), p - main_preempts);
+                        main_clocks = info.runClocks; main_preempts = p;
+                    }
+                }
+                window_begin = now; frames = over50 = over100 = gameplay_frames = 0; worst = 0; swap_total = 0;
             }
         }
 #endif

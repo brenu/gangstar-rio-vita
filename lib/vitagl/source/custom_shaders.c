@@ -27,6 +27,32 @@
 #include "utils/index_max.h"
 #include "utils/glsl_utils.h"
 #include "utils/shacccg_paramquery.h"
+#ifdef VGL_RIO_NEAR_MIPS
+#include "utils/near_mips.h"
+static unsigned rio_ped_mip_mode = 1, rio_ped_mip_draws[2];
+void vglPedestrianMipMode(unsigned mode, unsigned draws[2]) {
+    if (mode <= 1) rio_ped_mip_mode = mode;
+    draws[0]=rio_ped_mip_draws[0];draws[1]=rio_ped_mip_draws[1];
+    rio_ped_mip_draws[0]=rio_ped_mip_draws[1]=0;
+}
+#endif
+static inline void rio_bind_fragment_texture(unsigned unit, texture *tex) {
+#ifdef VGL_RIO_NEAR_MIPS
+    unsigned near_bias = __atomic_load_n(&tex->rio_near_mip_bias, __ATOMIC_RELAXED);
+    if (near_bias) {
+        SceGxmTexture sampled;
+        if (rio_ped_mip_mode)
+            vgl_rio_near_mips((uint32_t *)&sampled, (const uint32_t *)&tex->gxm_tex,
+                             tex->mip_count, near_bias);
+        else
+            vgl_rio_pedestrian_256((uint32_t *)&sampled, (const uint32_t *)&tex->gxm_tex, tex->mip_count);
+        ++rio_ped_mip_draws[rio_ped_mip_mode];
+        sceGxmSetFragmentTexture(gxm_context, unit, &sampled);
+        return;
+    }
+#endif
+    sceGxmSetFragmentTexture(gxm_context, unit, &tex->gxm_tex);
+}
 #if defined(HAVE_SHADER_CACHE) || defined(HAVE_TEX_CACHE)
 #define XXH_STATIC_LINKING_ONLY
 #define XXH_IMPLEMENTATION
@@ -959,7 +985,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			rio_bind_fragment_texture(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1178,7 +1204,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean 
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			rio_bind_fragment_texture(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1448,7 +1474,7 @@ GLboolean _glDrawElements_CustomShadersRangeIMPL(uint16_t *idx_buf, GLsizei coun
 				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
 				tex->overridden = GL_FALSE;
 			}
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			rio_bind_fragment_texture(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {
@@ -1804,7 +1830,7 @@ void _vglDrawObjects_CustomShadersIMPL() {
 #ifndef TEXTURES_SPEEDHACK
 			tex->last_frame = vgl_framecount;
 #endif
-			sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
+			rio_bind_fragment_texture(i, tex);
 #ifdef HAVE_GLSL_TEXTURE_SIZE
 			glsl_samplers_info *info = p->frag_texunits[i]->sampler;
 			if (info) {

@@ -54,36 +54,36 @@ void gangstar_render_stage_end(unsigned stage,uint64_t began) {
 void gangstar_render_report(void) {
  if(vglGetIndexScanStats) {
   uint64_t calls[2],elements[2];vglGetIndexScanStats(calls,elements);
-  l_info("RIO_INDEX_SCAN implementation=typed_four_lane u16_calls=%llu u16_indices=%llu u32_calls=%llu u32_indices=%llu",
+  l_warn("RIO_INDEX_SCAN implementation=typed_four_lane u16_calls=%llu u16_indices=%llu u32_calls=%llu u32_indices=%llu",
    (unsigned long long)calls[0],(unsigned long long)elements[0],(unsigned long long)calls[1],(unsigned long long)elements[1]);
  }
 
- l_info("RIO_VERTEX_COPY_TIME calls=%u samples=%u sampled_us=%llu worst_sample_us=%llu",
+ l_warn("RIO_VERTEX_COPY_TIME calls=%u samples=%u sampled_us=%llu worst_sample_us=%llu",
   vertex_copy.calls,vertex_copy.samples,(unsigned long long)vertex_copy.us,(unsigned long long)vertex_copy.worst);
  vertex_copy=(typeof(vertex_copy)){0};
  if(vglGetRejectedDrawSetupStats) {
   unsigned rejected;vglGetRejectedDrawSetupStats(&rejected);
-  l_info("RIO_DRAW_SETUP rejected=%u",rejected);
+  l_warn("RIO_DRAW_SETUP rejected=%u",rejected);
  }
 #ifdef GANGSTAR_SELECTIVE_VERTEX_COPY
  gangstar_vertex_scratch_report();
 #endif
  if(vglGetSelectiveVertexStats) {
   unsigned copied,direct;uint64_t bytes;vglGetSelectiveVertexStats(&copied,&direct,&bytes);
-  l_info("RIO_SELECTIVE_VERTEX copied_draws=%u direct_draws=%u copied_bytes=%llu",copied,direct,(unsigned long long)bytes);
+  l_warn("RIO_SELECTIVE_VERTEX copied_draws=%u direct_draws=%u copied_bytes=%llu",copied,direct,(unsigned long long)bytes);
  }
  if(vglGetVertexRangeStats) {
   unsigned draws,trimmed;uint64_t saved;vglGetVertexRangeStats(&draws,&trimmed,&saved);
-  l_info("RIO_VERTEX_RANGE draws=%u trimmed=%u saved_prefix_vertices=%llu",draws,trimmed,(unsigned long long)saved);
+  l_warn("RIO_VERTEX_RANGE draws=%u trimmed=%u saved_prefix_vertices=%llu",draws,trimmed,(unsigned long long)saved);
  }
  static const char *stage_names[]={"scene_reset","vertex_shader_setup","index_prepare","gxm_submit","fragment_textures","vertex_prepare","vertex_patch","uniform_streams","vertex_layout","vertex_index_scan","vertex_copy"};
  for(unsigned i=0;i<11;++i) {
-  l_info("RIO_DRAW_STAGE op=%s samples=%u sampled_us=%llu worst_sample_us=%llu",stage_names[i],stages[i].calls,(unsigned long long)stages[i].us,(unsigned long long)stages[i].worst);
+  l_warn("RIO_DRAW_STAGE op=%s samples=%u sampled_us=%llu worst_sample_us=%llu",stage_names[i],stages[i].calls,(unsigned long long)stages[i].us,(unsigned long long)stages[i].worst);
   stages[i]=(typeof(stages[i])){0};
  }
  static const char *names[]={"draw_arrays","draw_elements","matrix4","uniform4","uniform1","uniform_location"};
  for(unsigned i=0;i<RIO_RENDER_KINDS;++i) {
-  l_info("RIO_RENDER_SAMPLE op=%s calls=%u work=%llu samples=%u sampled_us=%llu worst_sample_us=%llu",
+  l_warn("RIO_RENDER_SAMPLE op=%s calls=%u work=%llu samples=%u sampled_us=%llu worst_sample_us=%llu",
    names[i],sample[i].calls,(unsigned long long)sample[i].work,sample[i].samples,
    (unsigned long long)sample[i].us,(unsigned long long)sample[i].worst);
   sample[i]=(typeof(sample[i])){0};
