@@ -170,10 +170,17 @@ def main():
     mark = len(windows(ftp_get(a.host, DATA + "port.log"))) if a.attach else 0
     result = None
     seen_gameplay = False
+    log_bytes, log_grew = 0, started
     while time.monotonic() - started < 420:
         time.sleep(3 if stage == "title" else 5)
         log = ftp_get(a.host, DATA + "port.log")
         rows = windows(log)
+        # The log gains lines every 5 s of play; loading frames last up to ~10 s.
+        if len(log) != log_bytes:
+            log_bytes, log_grew = len(log), time.monotonic()
+        elif rows and time.monotonic() - log_grew > 30:
+            print("FROZEN: the log has not grown for 30 s", flush=True)
+            break
         (evidence / "port.log").write_bytes(log)
         loads = [i for i, r in enumerate(rows) if r.get("worst_us", 0) >= LOAD_US]
         if stage == "title":

@@ -1,5 +1,6 @@
 #include "gangstar_memory_relief.h"
 #include "gangstar_wait_perf.h"
+#include "gangstar_glq.h"
 #include "utils/logger.h"
 #include <errno.h>
 #include <stdatomic.h>
@@ -10,7 +11,12 @@ size_t gangstar_memory_relieve(size_t needed) {
     size_t target = needed > RIO_RELIEF_STEP ? needed : RIO_RELIEF_STEP;
     size_t freed = 0;
 #ifdef GANGSTAR_TEXTURE_HOT_CACHE
-    if (gangstar_wait_is_main()) freed = gangstar_texture_hot_relieve(target);
+    // The GL worker allocates for the frame thread; the cache is locked and its shared buffers are pinned.
+    if (gangstar_wait_is_main()
+#ifdef GANGSTAR_GL_QUEUE
+        || gangstar_glq_is_worker()
+#endif
+        ) freed = gangstar_texture_hot_relieve(target);
 #endif
 #ifdef GANGSTAR_SMALL_LIGHTMAPS
     if (freed < target) freed += gangstar_texture_source_relieve(target - freed);

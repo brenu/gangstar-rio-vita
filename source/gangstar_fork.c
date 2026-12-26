@@ -63,8 +63,9 @@ int gangstar_fork_start(void) {
     return helpers != 0;
 }
 
+int gangstar_fork_paused;   // comparison builds: the caller runs every piece
 void gangstar_fork_run(GangstarForkPiece fn, const void *context, unsigned pieces) {
-    if (!helpers || pieces < 2 || pieces > 0xffffu || atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) {
+    if (!helpers || gangstar_fork_paused || pieces < 2 || pieces > 0xffffu || atomic_flag_test_and_set_explicit(&busy, memory_order_acquire)) {
         for (unsigned i = 0; i < pieces; ++i) fn(context, i);
         return;
     }

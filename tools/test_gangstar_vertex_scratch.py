@@ -54,3 +54,48 @@ for sanitize in (False,True):
  subprocess.run(cmd+[str(p),'-o','work/tests/vertex_scratch'],check=True)
  subprocess.run(['work/tests/vertex_scratch'],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})
 print('Native scratch: actual alloc/release forwarding, live and retired range lookup, frame-end expiry, registration before use, removal before free, exact boundaries, pointer reuse, overflow fallback and 16000 concurrent lifetimes passed (ASan/UBSan)')
+
+# With the GL queue: releases of blocks a queued draw still reads wait for it.
+a=s.index('#ifdef GANGSTAR_GL_QUEUE\n/* The engine skins')
+code=s[a:b].replace('#include <psp2/kernel/threadmgr.h>\n','').replace('#include "gangstar_glq.h"\n','')
+late_prefix=prefix.replace('mock_heap[2]={0x1000,0x2000}','mock_heap[3]={0x1000,0x2000,0x1000}')+r"""
+#include <string.h>
+#define l_warn(...) ((void)printf(__VA_ARGS__))
+#include <stdio.h>
+static uint32_t consumed;static unsigned drains;static uint32_t queued;
+uint32_t gangstar_glq_consumed(void){return consumed;}
+int gangstar_glq_is_frame_thread(void){return 1;}
+void gangstar_glq_drain(void){++drains;consumed=queued;}
+"""
+late_main=r"""
+int main(void){
+ uintptr_t h=(uintptr_t)mock_heap,end=0;
+ for(unsigned start=0;start<2;++start) {// second pass: positions wrap at 2^32
+  consumed=start?0xfffffff0u:0;uint32_t t=consumed;unsigned f=atomic_load(&freed);
+  uintptr_t x=tracked_process_alloc(h,64),y=tracked_process_alloc(h,64),z=tracked_process_alloc(h,64);
+  assert(gangstar_vertex_scratch_live(x+63) && !gangstar_vertex_scratch_live(1));
+  gangstar_vertex_scratch_pin(x+8,t+16);gangstar_vertex_scratch_pin(y,t+48);gangstar_vertex_scratch_pin(x,t+32);
+  tracked_process_release(h,y);tracked_process_release(h,x);tracked_process_release(h,z);
+  assert(atomic_load(&freed)==f+1 && late.count==2);          // only the undrawn block went at once
+  gangstar_vertex_scratch_frame_end();
+  assert(gangstar_vertex_extra_range(x+63,&end)==1 && end==x+64 && !gangstar_vertex_scratch_live(x));
+  consumed=t+31;gangstar_vertex_scratch_release_late();assert(late.count==2);
+  consumed=t+32;gangstar_vertex_scratch_release_late();assert(late.count==1 && atomic_load(&freed)==f+2);   // x, though released after y
+  consumed=t+48;gangstar_vertex_scratch_release_late();assert(!late.count && atomic_load(&freed)==f+3);
+ }
+ // A block drawn and consumed before its release goes at once.
+ uintptr_t p=tracked_process_alloc(h,16);gangstar_vertex_scratch_pin(p,consumed);tracked_process_release(h,p);assert(!late.count);
+ // List full: the worker is waited for, nothing is lost.
+ unsigned f=atomic_load(&freed);queued=consumed+8;
+ for(unsigned i=0;i<RIO_LATE_RECORDS+1;++i){p=tracked_process_alloc(h,16);gangstar_vertex_scratch_pin(p,queued);tracked_process_release(h,p);}
+ assert(drains==1);gangstar_vertex_scratch_release_late();assert(!late.count && atomic_load(&freed)==f+RIO_LATE_RECORDS+1);
+ // Engine heap nearly full: late blocks return before the allocation.
+ queued=consumed+8;p=tracked_process_alloc(h,16);gangstar_vertex_scratch_pin(p,queued);tracked_process_release(h,p);
+ mock_heap[2]=0x1ff0;uintptr_t q=tracked_process_alloc(h,16);assert(drains==2 && !late.count);tracked_process_release(h,q);
+ assert(!registry.count);
+}
+"""
+p=Path('work/tests/vertex_scratch_late.c');p.write_text(late_prefix+code+late_main)
+subprocess.run(['cc','-std=c11','-O1','-Wall','-Wextra','-Werror','-pthread','-DGANGSTAR_RELEASE_BUILD','-DGANGSTAR_GL_QUEUE','-fsanitize=address,undefined','-I','source',str(p),'-o','work/tests/vertex_scratch_late'],check=True)
+subprocess.run(['work/tests/vertex_scratch_late'],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})
+print('Native scratch with the GL queue: late release after consumption, out of order, position wrap, full list and full heap passed (ASan/UBSan)')

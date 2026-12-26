@@ -1,3 +1,4 @@
+#include "gangstar_glq.h"
 #include "gangstar_diagnostics.h"
 #include "gangstar_stream_prefetch.h"
 #ifdef GANGSTAR_MATERIAL_PREFETCH
@@ -2153,6 +2154,7 @@ void gangstar_native_reuse_report(void) {
 #endif
 
 #ifdef GANGSTAR_NATIVE_STARTUP_PROFILE
+    GANGSTAR_GL_SYNC();
     l_info("RIO_GPU_MEMORY vram_free=%u vram_total=%u ram_free=%u physical_free=%u",
         (unsigned)vglMemFree(VGL_MEM_VRAM), (unsigned)vglMemTotal(VGL_MEM_VRAM),
         (unsigned)vglMemFree(VGL_MEM_RAM), (unsigned)vglMemFree(VGL_MEM_SLOW));

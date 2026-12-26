@@ -1,7 +1,5 @@
 #include "gangstar_memory_relief.h"
-#ifdef GANGSTAR_GL_QUEUE
 #include "gangstar_glq.h"
-#endif
 #include "gangstar_lightmap_pool.h"
 #include "gangstar_spill_pool.h"
 #include "gangstar_jni_strings.h"
@@ -303,6 +301,7 @@ static int gangstar_main(void) {
                 struct mallinfo heap = mallinfo();
                 SceKernelFreeMemorySizeInfo kernel = {.size = sizeof(kernel)};
                 sceKernelGetFreeMemorySize(&kernel);
+                GANGSTAR_GL_SYNC();   // vglMemFree walks vitaGL's pools
                 l_warn("RIO_PERF_RELEASE frames=%u fps=%u.%u frame_us=%u worst_us=%u over50ms=%u over100ms=%u "
                     "swap_us=%u heap_used_k=%u heap_free_k=%u user_free_k=%u vram_free_k=%u vglram_free_k=%u gameplay_frames=%u arm_mhz=%d",
                     frames, fps10 / 10, fps10 % 10, (unsigned)(span / frames), (unsigned)worst, over50, over100,
@@ -311,8 +310,14 @@ static int gangstar_main(void) {
                     (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024), (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024), gameplay_frames,
                     scePowerGetArmClockFrequency());
                 { void gangstar_thread_census_report(unsigned); gangstar_thread_census_report(frames); }
+#ifdef GANGSTAR_GL_QUEUE
+                gangstar_glq_report(frames);
+#endif
 #ifdef GANGSTAR_PHYSICS_WALK
                 { void gangstar_physics_walk_report(unsigned); gangstar_physics_walk_report(frames); }
+#endif
+#ifdef GANGSTAR_STATIC_BUFFERS
+                { void gangstar_static_buffers_report(unsigned); gangstar_static_buffers_report(frames); }
 #endif
 #ifdef GANGSTAR_OBJECT_COLLECT
                 { void gangstar_object_collect_report(unsigned); gangstar_object_collect_report(frames); }
@@ -436,7 +441,7 @@ static int gangstar_main(void) {
             { void gangstar_gl_census_report(unsigned); gangstar_gl_census_report(sample.frames); }
 #endif
 #ifdef GANGSTAR_GL_QUEUE
-            gangstar_glq_report();
+            gangstar_glq_report(sample.frames);
 #endif
 #ifdef GANGSTAR_REPEAT_CENSUS
             { void gangstar_repeat_census_report(void); gangstar_repeat_census_report(); }

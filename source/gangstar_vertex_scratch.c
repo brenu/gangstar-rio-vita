@@ -130,7 +130,51 @@ void gangstar_vertex_snapshot_failure(unsigned reason,const void *source,size_t 
  static unsigned reports;
  if(reports++<4)l_warn("RIO_SNAPSHOT_FAILURE reason=%u source=%p bytes=%u limit=%p stride=%u vertices=%u",reason,source,(unsigned)bytes,(void *)limit,stride,vertices);
 }
+#ifdef GANGSTAR_GL_QUEUE
+/* The engine skins a mesh into a temporary block, draws it and releases it,
+ * and the next mesh reuses the memory. Queued draws would have to copy the
+ * block; instead its release waits until the GL worker has consumed the draw.
+ * The heap is not thread safe: only the frame thread releases late blocks. */
+#include <psp2/kernel/threadmgr.h>
+#include "gangstar_glq.h"
+static RioLateReleases late;
+static struct {unsigned deferred,drained,peak;} late_stats;
+int gangstar_vertex_scratch_live(uintptr_t pointer) {
+ if(!atomic_load_explicit(&ready,memory_order_acquire))return 0;
+ pthread_mutex_lock(&lock);int live=rio_scratch_find(&registry,pointer)!=0;pthread_mutex_unlock(&lock);
+ return live;
+}
+void gangstar_vertex_scratch_pin(uintptr_t pointer,uint32_t position) {
+ pthread_mutex_lock(&lock);
+ RioScratchRecord *r=rio_scratch_find(&registry,pointer);
+ if(r){r->position=position;r->pinned=1;}
+ pthread_mutex_unlock(&lock);
+}
+void gangstar_vertex_scratch_release_late(void) {
+ for(;late.count;) {
+  RioLateRelease r;
+  pthread_mutex_lock(&lock);int found=rio_late_pop(&late,gangstar_glq_consumed(),&r);pthread_mutex_unlock(&lock);
+  if(!found)return;
+  original_release(r.heap,r.begin);
+ }
+}
+// Give the engine's heap back everything it would have had.
+static void late_make_room(uintptr_t heap,int bytes) {
+ const uintptr_t *h=(const uintptr_t *)heap;// begin, end, top
+ if(!late.count || !h[0] || !gangstar_glq_is_frame_thread())return;
+ gangstar_vertex_scratch_release_late();
+ if(!late.count || h[2]+(unsigned)bytes+16u<=h[1])return;
+ ++late_stats.drained;gangstar_glq_drain();gangstar_vertex_scratch_release_late();
+}
+void gangstar_vertex_scratch_late_report(unsigned frames) {
+ l_warn("RIO_GLQ_LATE deferred_per_frame_x10=%u drained=%u peak=%u",late_stats.deferred*10/frames,late_stats.drained,late_stats.peak);
+ memset(&late_stats,0,sizeof(late_stats));
+}
+#endif
 static uintptr_t tracked_process_alloc(uintptr_t heap,int bytes) {
+#ifdef GANGSTAR_GL_QUEUE
+ late_make_room(heap,bytes);
+#endif
 #ifndef GANGSTAR_RELEASE_BUILD
  uint32_t caller=(uint32_t)(uintptr_t)__builtin_return_address(0);
 #endif
@@ -170,7 +214,19 @@ static void tracked_process_release(uintptr_t heap,uintptr_t pointer) {
 #ifndef GANGSTAR_RELEASE_BUILD
  {uintptr_t end=0;if(rio_scratch_lookup(&registry,pointer,&end)>0 && end-pointer<=heap_stats.live)heap_stats.live-=end-pointer;}
 #endif
+#ifdef GANGSTAR_GL_QUEUE
+ RioScratchRecord *r=rio_scratch_find(&registry,pointer);
+ int wait=0;
+ if(r && r->begin==pointer && r->pinned && rio_late_pending(r->position,gangstar_glq_consumed())) {
+  wait=rio_late_push(&late,(RioLateRelease){heap,r->begin,r->end,r->position})?1:-1;
+  ++late_stats.deferred;if(late.count>late_stats.peak)late_stats.peak=late.count;
+ }
+#endif
  rio_scratch_remove(&registry,pointer);++removals;pthread_mutex_unlock(&lock);
+#ifdef GANGSTAR_GL_QUEUE
+ if(wait>0)return;
+ if(wait<0)gangstar_glq_drain();// list full
+#endif
  original_release(heap,pointer);
 }
 int gangstar_glq_owns(uintptr_t,uintptr_t *) __attribute__((weak));
@@ -181,6 +237,10 @@ int gangstar_vertex_extra_range(uintptr_t pointer,uintptr_t *end) {
  pthread_mutex_lock(&lock);
  int result=rio_scratch_lookup(&registry,pointer,end);
  if(!result){result=rio_scratch_lookup(&retired,pointer,end);if(result>0)++retired_hits;}
+#ifdef GANGSTAR_GL_QUEUE
+ // The worker may draw after frame end cleared `retired`: still temporary memory.
+ if(!result)result=rio_late_lookup(&late,pointer,end);
+#endif
  if(result>0)++hits;
  pthread_mutex_unlock(&lock);return result;
 }

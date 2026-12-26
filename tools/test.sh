@@ -278,6 +278,8 @@ cc -std=gnu11 -O1 -g -fsanitize=address,undefined -pthread -Wall -Wextra -Werror
 work/tests/gangstar_glq
 cc -std=gnu11 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror -Wno-unused-function -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq_tsan
 work/tests/gangstar_glq_tsan
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_static_buffers.c -o work/tests/gangstar_static_buffers
+work/tests/gangstar_static_buffers
 cc -std=gnu11 -O2 -pthread -Wall -Wextra -Werror -Wno-unused-function -DGLQ_RING_BYTES=65536u -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq_big
 work/tests/gangstar_glq_big
 # Without the small-draw copy the reused "UI" array must be caught as a mismatch.

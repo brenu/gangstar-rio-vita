@@ -1,4 +1,5 @@
 /* Atlas streaming: placeholder now, full chain from a worker (see header). */
+#include "gangstar_glq.h"
 #include "gangstar_atlas_stream.h"
 #include "gangstar_archive_cache.h"
 #include <errno.h>
@@ -436,6 +437,22 @@ static void swap(RioAtlasJob *job) { rio_atlas_test_swap(job); }
 static int gangstar_texture_hot_offer(int a, uint64_t o, uint32_t s, void *d) { (void)a; (void)o; (void)s; (void)d; return 0; }
 #endif
 
+// Upload a taken job, then keep or free its bytes.
+static void finish_swap(RioAtlasJob *job) {
+    uint64_t began = now_us();
+    swap(job);
+    swap_us += now_us() - began;
+    // A full target is the entry's exact bytes: keep it for the next reopen.
+    // Lightmaps stay out of it: the source cache already keeps the ones worth keeping.
+    if (!job->full || job->lightmap || !gangstar_texture_hot_offer(job->archive, job->offset, job->size, job->data))
+        free(job->data);
+}
+#ifdef GANGSTAR_GL_QUEUE
+// On the GL worker, in order with the draws: waiting for the queue to empty
+// here cost up to 9 ms per frame while driving.
+static void queued_swap(void *taken) { finish_swap(taken); free(taken); }
+#endif
+
 // Frame thread, once per frame: up to RIO_ATLAS_SWAP_MAX swaps, stopping once
 // RIO_ATLAS_SWAP_BYTES were uploaded (always at least one ready swap).
 void gangstar_atlas_stream_frame(void) {
@@ -451,14 +468,13 @@ void gangstar_atlas_stream_frame(void) {
         ++table.swapped;
         pthread_cond_signal(&work);
         pthread_mutex_unlock(&lock);
-        uint64_t began = now_us();
-        swap(&job);
-        swap_us += now_us() - began;
         uploaded += rio_atlas_job_bytes(&job);
-        // A full target is the entry's exact bytes: keep it for the next reopen.
-        // Lightmaps stay out of it: the source cache already keeps the ones worth keeping.
-        if (!job.full || job.lightmap || !gangstar_texture_hot_offer(job.archive, job.offset, job.size, job.data))
-            free(job.data);
+#ifdef GANGSTAR_GL_QUEUE
+        RioAtlasJob *taken = malloc(sizeof(*taken));
+        if (taken) { *taken = job; gangstar_glq_call(queued_swap, taken); continue; }
+        GANGSTAR_GL_SYNC();
+#endif
+        finish_swap(&job);
     }
 }
 

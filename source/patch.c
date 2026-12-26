@@ -623,6 +623,9 @@ void so_patch(void) {
 #ifdef GANGSTAR_PHYSICS_WALK
     { void gangstar_physics_walk_install(void); gangstar_physics_walk_install(); }
 #endif
+#ifdef GANGSTAR_STATIC_BUFFERS
+    { void gangstar_static_buffers_install(void); gangstar_static_buffers_install(); }
+#endif
 #ifdef GANGSTAR_OBJECT_COLLECT
     { void gangstar_object_collect_install(void); gangstar_object_collect_install(); }
 #endif

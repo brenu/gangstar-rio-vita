@@ -89,6 +89,12 @@ extern void *_Znwj;
 #include "reimpl/egl.h"
 #include "reimpl/time64.h"
 #include "reimpl/asset_manager.h"
+#ifdef GANGSTAR_STATIC_BUFFERS
+void gangstar_static_attrib_pointer(void);
+#define RIO_ATTRIB_POINTER gangstar_static_attrib_pointer
+#else
+#define RIO_ATTRIB_POINTER glVertexAttribPointer_soloader
+#endif
 
 
 const unsigned int __page_size = PAGE_SIZE;
@@ -130,7 +136,7 @@ static void *gangstar_egl_get_proc_address(const char *name) {
     if (!strcmp(name, "glTexSubImage2D")) return (void *)gangstar_tex_sub_image;
     if (!strcmp(name, "glCompressedTexImage2D")) return (void *)gangstar_compressed_tex_image;
     if (!strcmp(name, "glDeleteTextures")) return (void *)RIO_DELETE_TEXTURES;
-    if (!strcmp(name, "glVertexAttribPointer")) return (void *)glVertexAttribPointer_soloader;
+    if (!strcmp(name, "glVertexAttribPointer")) return (void *)RIO_ATTRIB_POINTER;
     return real;
 }
 
@@ -1408,7 +1414,7 @@ so_default_dynlib default_dynlib[] = {
         { "glValidateProgram", (uintptr_t)&ret0 },
         { "glVertexAttrib4f", (uintptr_t)&glVertexAttrib4f },
         { "glVertexAttrib4fv", (uintptr_t)&glVertexAttrib4fv },
-        { "glVertexAttribPointer", (uintptr_t)&glVertexAttribPointer_soloader },
+        { "glVertexAttribPointer", (uintptr_t)&RIO_ATTRIB_POINTER },
         { "glVertexPointer", (uintptr_t)&glVertexPointer },
         { "glViewport", (uintptr_t)&glViewport },
         { "glWeightPointerOES", (uintptr_t)&ret0 },

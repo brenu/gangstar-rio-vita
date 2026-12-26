@@ -67,12 +67,22 @@ static void g_draw_arrays(GLenum mode, GLint first, GLsizei count) {
     note(h);
 }
 static int swaps;
+static void ordered(void *p) { note(0x1100 + *(unsigned *)p); free(p); }   // as the texture swaps: owns its argument
+static void g_tex_parameter(GLenum t, GLenum n, GLint v) { note(0x1200 + t * 3 + n * 5 + (unsigned)v); }
 static void g_swap(void) { note(0xf00 + swaps++); }
 
 /* -------------------------------------------- the engine's memory classes */
+// A block whose release waits for the worker: drawn in place, never copied.
+static uint8_t kept_block[1024]; static uint32_t kept_position; static unsigned kept_pins;
+int glq_test_live(uintptr_t p) { return p >= (uintptr_t)kept_block && p < (uintptr_t)kept_block + sizeof(kept_block); }
+void glq_test_pin(uintptr_t p, uint32_t position) { assert(glq_test_live(p)); kept_position = position; ++kept_pins; }
+static void kept_reuse(void) {   // what the late release guarantees
+    while (gangstar_glq_running() && (int32_t)(kept_position - gangstar_glq_consumed()) > 0) usleep(5);
+}
 static uint8_t heap_block[1024], *stack_lo, *stack_hi;
 int glq_test_extra_range(uintptr_t p, uintptr_t *end) {
     if (p >= (uintptr_t)heap_block && p < (uintptr_t)heap_block + sizeof(heap_block)) { *end = (uintptr_t)heap_block + sizeof(heap_block); return 1; }
+    if (glq_test_live(p)) { *end = (uintptr_t)kept_block + sizeof(kept_block); return 1; }
     if (gangstar_glq_owns(p, end)) return 1;
     return 0;
 }
@@ -117,6 +127,22 @@ static void frame(unsigned seed) {
         uint8_t small_indices[4] = {0, (uint8_t)(round % 9), 5, 7};
         CALL(glDrawElements, 5u, 4, GL_UNSIGNED_BYTE, small_indices);
         memset(heap_block, 0xaa, sizeof(heap_block)); memset(small_indices, 0, sizeof(small_indices));
+        unsigned *owned = malloc(sizeof(*owned)); *owned = round;
+        CALL(glTexParameteri, 1u, 2u, (int)round);
+        gangstar_glq_call(ordered, owned);
+        // A kept block, alone and mixed with a volatile one.
+        kept_reuse();
+        for (unsigned i = 0; i < sizeof(kept_block); ++i) kept_block[i] = (uint8_t)(i * 17 + round + seed);
+        for (unsigned i = 0; i < sizeof(heap_block); ++i) heap_block[i] = (uint8_t)(i * 19 + round);
+        uint64_t copied = stats.copied_bytes;
+        CALL(glVertexAttribPointer, 0u, 2, GL_FLOAT, 0, 12, kept_block + 8);
+        CALL(glVertexAttribPointer, 1u, 4, GL_UNSIGNED_BYTE, 1, 12, kept_block + 16);
+        uint16_t kept_indices[3] = {(uint16_t)round, 40, 7};
+        CALL(glDrawElements, 4u, 3, GL_UNSIGNED_SHORT, kept_indices); memset(kept_indices, 0xff, sizeof(kept_indices));
+        assert(stats.copied_bytes == copied);
+        CALL(glVertexAttribPointer, 1u, 4, GL_UNSIGNED_BYTE, 1, 12, heap_block + 4);
+        CALL(glDrawArrays, 5u, 2, 9);
+        memset(heap_block, 0x77, sizeof(heap_block));
         // Stack stream with glDrawArrays from a non-zero first vertex.
         CALL(glDisableVertexAttribArray, 1u);
         CALL(glVertexAttribPointer, 0u, 2, GL_SHORT, 0, 8, stack_vertices);
@@ -180,6 +206,7 @@ int main(void) {
     glq_test_set_target("glVertexAttrib4f", g_vertex_attrib4f);
     glq_test_set_target("glDrawElements", g_draw_elements);
     glq_test_set_target("glDrawArrays", g_draw_arrays);
+    glq_test_set_target("glTexParameteri", g_tex_parameter);
 
     reset_gl();
     for (unsigned s = 0; s < 3; ++s) frame(s);
@@ -187,6 +214,9 @@ int main(void) {
     assert(direct_count > 300);
 
     static uint8_t storage[GLQ_RING_BYTES] __attribute__((aligned(64)));
+    // Twice: from zero, and with the 32-bit byte counters wrapping mid-run.
+    for (unsigned pass = 0; pass < 2; ++pass) {
+    glq_test_origin = pass ? 0u - 8192u - 24u : 0; kept_position = glq_test_origin; kept_pins = 0;
     reset_gl();
     glq_test_start(storage);
     for (unsigned s = 0; s < 3; ++s) frame(s);
@@ -196,6 +226,9 @@ int main(void) {
         if (gl.log[i] != direct[i]) { printf("mismatch at call %u: %llx vs %llx\n", i, (unsigned long long)gl.log[i], (unsigned long long)direct[i]); return 1; }
     }
     assert(swaps == 36);
+    assert(kept_pins == 36 * 3);   // two streams, then one
+    if (pass) assert(gangstar_glq_consumed() < glq_test_origin);   // it did wrap
+    }
     assert(glq_test_sync_draws() == 0);
     printf("GL queue: %u calls replayed identically through a %u-byte ring (wraparound), volatile heap/stack/uniform/index data and reused small-draw arrays captured, VBO offsets kept, frame fence passed\n",
         direct_count, (unsigned)GLQ_RING_BYTES);

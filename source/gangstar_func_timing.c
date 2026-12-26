@@ -12,7 +12,14 @@ extern so_module so_mod;
 
 typedef struct { uint32_t offset; const char *name; } Target;
 static const Target targets[] = {
-#if GANGSTAR_FUNC_TIMING_ZOOM == 3   // physics step
+#if GANGSTAR_FUNC_TIMING_ZOOM == 4   // drawing; vitaGL's stages are added by the report
+    {0x885118, "GLDriver::drawImpl"},
+    {0x88642c, "Draw::renderStates"},
+    {0x87f6a0, "Draw::materialParameters"},
+    {0x87dcf8, "Draw::automaticParameters"},
+    {0x87d2d4, "Draw::setupArrays"},
+    {0x885be0, "Draw::drawPrimitives"},
+#elif GANGSTAR_FUNC_TIMING_ZOOM == 3   // physics step
     {0x96cc78, "b2World::Step"},
     {0x96a68c, "Phys::Collide"},
     {0x96c174, "Phys::Solve"},
@@ -92,12 +99,16 @@ static const Target targets[] = {
 static uintptr_t original[HOOKS];
 static uint64_t spent[HOOKS]; static unsigned calls[HOOKS], depth[HOOKS];
 
-typedef uint64_t (*Fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-#define HOOK(i) static uint64_t h##i(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g, uint32_t h) { \
-    if (depth[i]) return ((Fn)original[i])(a, b, c, d, e, f, g, h); \
-    uint64_t t = sceKernelGetProcessTimeWide(); ++depth[i]; \
-    uint64_t r = ((Fn)original[i])(a, b, c, d, e, f, g, h); \
-    --depth[i]; spent[i] += sceKernelGetProcessTimeWide() - t; ++calls[i]; return r; }
+// Twelve argument words: four registers and eight from the stack. Some targets
+// take nine (Draw::materialParameters); extra words are harmless, missing ones
+// are not, since the target would read junk from this hook's own frame.
+typedef uint32_t W;
+typedef uint64_t (*Fn)(W, W, W, W, W, W, W, W, W, W, W, W);
+#define HOOK(n) static uint64_t h##n(W a, W b, W c, W d, W e, W f, W g, W h, W i, W j, W k, W l) { \
+    if (depth[n]) return ((Fn)original[n])(a, b, c, d, e, f, g, h, i, j, k, l); \
+    uint64_t t = sceKernelGetProcessTimeWide(); ++depth[n]; \
+    uint64_t r = ((Fn)original[n])(a, b, c, d, e, f, g, h, i, j, k, l); \
+    --depth[n]; spent[n] += sceKernelGetProcessTimeWide() - t; ++calls[n]; return r; }
 HOOK(0) HOOK(1) HOOK(2) HOOK(3) HOOK(4) HOOK(5) HOOK(6) HOOK(7) HOOK(8) HOOK(9)
 HOOK(10) HOOK(11) HOOK(12) HOOK(13) HOOK(14) HOOK(15) HOOK(16) HOOK(17) HOOK(18) HOOK(19)
 HOOK(20) HOOK(21) HOOK(22) HOOK(23) HOOK(24) HOOK(25) HOOK(26) HOOK(27) HOOK(28) HOOK(29)
@@ -134,8 +145,34 @@ void gangstar_func_timing_install(void) {
         hook_addr(address, hooks[i]);
     }
 }
+#if GANGSTAR_FUNC_TIMING_ZOOM == 4
+#include <vitaGL.h>
+extern void vglGetSelectiveVertexStats(unsigned *, unsigned *, uint64_t *) __attribute__((weak));
+static struct { uint64_t us; unsigned calls; } gl_stages[12];
+uint64_t gangstar_render_stage_clock(void) { return sceKernelGetProcessTimeWide(); }
+void gangstar_render_stage_end(unsigned stage, uint64_t began) {
+    if (stage < 12) { gl_stages[stage].us += sceKernelGetProcessTimeWide() - began; ++gl_stages[stage].calls; }
+}
+uint64_t gangstar_vertex_copy_begin(void) { return sceKernelGetProcessTimeWide(); }
+void gangstar_vertex_copy_end(uint64_t began) { gangstar_render_stage_end(11, began); }
+static void gl_report(unsigned frames) {
+    static const char *const names[12] = {"scene", "setup", "indices", "submit", "4 bindings", "5 streams", "6 program", "7 uniforms+streams",
+        "8 textures", "9 index scan", "10 copy decision+copy", "11 vertex copy"};
+    for (unsigned i = 0; i < 12; ++i) if (gl_stages[i].calls) {
+        l_warn("RIO_FUNC_TIMING fn=GL %s us_per_frame=%u calls_per_frame_x10=%u", names[i], (unsigned)(gl_stages[i].us / frames), gl_stages[i].calls * 10 / frames);
+        gl_stages[i].us = 0; gl_stages[i].calls = 0;
+    }
+    if (vglGetSelectiveVertexStats) {
+        unsigned copied, direct; uint64_t bytes; vglGetSelectiveVertexStats(&copied, &direct, &bytes);
+        l_warn("RIO_FUNC_TIMING_GL per_frame_x10 copied_draws=%u direct_draws=%u bytes_per_frame=%u", copied * 10 / frames, direct * 10 / frames, (unsigned)(bytes / frames));
+    }
+}
+#endif
 void gangstar_func_timing_report(unsigned frames) {
     if (!frames) return;
+#if GANGSTAR_FUNC_TIMING_ZOOM == 4
+    gl_report(frames);
+#endif
     for (unsigned i = 0; i < N; ++i) if (original[i]) {
         l_warn("RIO_FUNC_TIMING fn=%s us_per_frame=%u calls_per_frame_x10=%u", targets[i].name, (unsigned)(spent[i] / frames),
             calls[i] * 10 / frames);

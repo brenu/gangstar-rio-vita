@@ -1,3 +1,4 @@
+#include "gangstar_glq.h"
 #ifdef GANGSTAR_ATLAS_STREAMING
 #include <stdint.h>
 void gangstar_atlas_stream_uploaded(unsigned level, unsigned format, uint32_t bytes, const void *data, unsigned bound);
@@ -69,6 +70,7 @@ void gangstar_texture_alloc_failure(const void *texture,int level,unsigned width
         l_error("RIO_TEXTURE_OOM texture=%p level=%d width=%u height=%u required=%u",
             texture,level,width,height,(unsigned)required);
 #ifdef GANGSTAR_UPLOAD_STAGES
+        GANGSTAR_GL_SYNC();
 #if defined(__GLIBC__)
         struct mallinfo2 heap=mallinfo2();
 #else
@@ -171,6 +173,7 @@ static void texture_level(uint64_t began, GLint level, GLsizei width, GLsizei he
 // each upload so the native check only sees errors from that upload itself.
 static atomic_uint stale_gl_errors;
 static void discard_stale_gl_error(const char *api) {
+    GANGSTAR_GL_SYNC();   // every upload wrapper starts here
     GLenum stale = glGetError();
     if (stale == GL_NO_ERROR) return;
     unsigned seen = atomic_fetch_add_explicit(&stale_gl_errors, 1, memory_order_relaxed);
@@ -266,6 +269,7 @@ void gangstar_upload_report(void) {
     uint64_t now = sceKernelGetProcessTimeWide();
     if (gangstar_texture_census && now >= next_census) {
         unsigned counts[6];
+        GANGSTAR_GL_SYNC();
         gangstar_texture_census(counts);
 #if defined(__GLIBC__)
         struct mallinfo2 heap = mallinfo2();

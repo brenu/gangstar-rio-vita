@@ -160,11 +160,17 @@ static void gl_swap_buffers(void) { vglSwapBuffers(GL_FALSE); }
 void gl_swap() {
 #ifdef GANGSTAR_GL_QUEUE
     gangstar_glq_swap(gl_swap_buffers);
+#ifdef GLQ_COMPARE
+    gangstar_glq_compare_frame();
+#endif
 #else
     vglSwapBuffers(GL_FALSE);
 #endif
 #ifdef GANGSTAR_SELECTIVE_VERTEX_COPY
     gangstar_vertex_scratch_frame_end();
+#endif
+#ifdef GANGSTAR_STATIC_BUFFERS
+    { void gangstar_static_buffers_frame_end(void); gangstar_static_buffers_frame_end(); }
 #endif
 }
 

@@ -29,5 +29,21 @@ void gangstar_glq_swap(void (*swap)(void));
 void gangstar_glq_clear(float r, float g, float b, float a, unsigned mask);
 // True for addresses inside the ring's copied data (vitaGL must snapshot them).
 int gangstar_glq_owns(uintptr_t address, uintptr_t *end);
-void gangstar_glq_report(void);
+void gangstar_glq_report(unsigned frames);
+uint32_t gangstar_glq_consumed(void);      // ring position the worker has finished
+int gangstar_glq_is_frame_thread(void);
+int gangstar_glq_is_worker(void);
+// Run fn(argument), which may call vitaGL, in order with the queued GL calls:
+// on the worker when it runs, at once otherwise. Frame thread only.
+void gangstar_glq_call(void (*fn)(void *), void *argument);
+// GANGSTAR_GL_QUEUE_COMPARE: call once per frame after the swap. Switches the
+// queue on and off every two seconds and logs both frame times.
+void gangstar_glq_compare_frame(void);
+/* The port's own vitaGL calls bypass the game's patched imports, so each must
+ * wait for the worker first: put this before any gl or vgl call in port code. */
+#ifdef GANGSTAR_GL_QUEUE
+#define GANGSTAR_GL_SYNC() gangstar_glq_drain()
+#else
+#define GANGSTAR_GL_SYNC() ((void)0)
+#endif
 #endif

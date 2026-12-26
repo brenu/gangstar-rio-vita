@@ -1,3 +1,4 @@
+#include "gangstar_glq.h"
 #include "gangstar_shader_warmup.h"
 #include "utils/utils.h"
 #include "utils/logger.h"
@@ -98,6 +99,7 @@ void gangstar_shader_warmup(void) {
     unsigned loaded = 0, failed = 0, seen = 0;
     uint64_t started = sceKernelGetProcessTimeWide();
     struct dirent *entry;
+    GANGSTAR_GL_SYNC();
     while (seen < PAIR_LIMIT && (entry = readdir(directory))) {
         size_t n = strlen(entry->d_name);
         if (n != 44 || strcmp(entry->d_name + 40, ".rsw")) continue;

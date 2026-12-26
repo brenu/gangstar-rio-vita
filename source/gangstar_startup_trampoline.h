@@ -15,6 +15,7 @@ static inline int rio_startup_trampoline(uint32_t out[6], uint32_t address,
             ((word & 0xffff0ff0) == 0xe1a00000 && rd != 15 && (word & 15) != 15) ||
             ((word & 0xffff0fff) == 0xe3a00000 && rd != 15) ||
             ((word & 0xfffff000) == 0xe24dd000) ||
+            ((word & 0xfff00fff) == 0xe2500000 && ((word >> 16) & 15) != 15 && rd != 15) ||   // subs rd, rn, #0
             ((word & 0xffbf0f00) == 0xed2d0b00) ||                                          // vpush {dN-dM}
             ((word & 0xfff000f0) == 0xe1d000b0 && ((word >> 16) & 15) != 15 && rd != 15) ||   // ldrh rd, [rn, #imm]
             ((word & 0xff300e00) == 0xed100a00 && ((word >> 16) & 15) != 15) ||              // vldr s/d, [rn, #+-imm]

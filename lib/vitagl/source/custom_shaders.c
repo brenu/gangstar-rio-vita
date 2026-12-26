@@ -453,6 +453,8 @@ static GLboolean rio_has_client_stream(program *p) {
  }
  return GL_FALSE;
 }
+// The game knows which vertex buffers it no longer changes: no copy for those.
+extern int gangstar_static_stream(unsigned,uintptr_t,uintptr_t) __attribute__((weak));
 typedef struct {uintptr_t begin,end;uint32_t attributes;} RioVertexCopySpan;
 static GLboolean rio_vertex_stream_extent(SceGxmVertexAttribute *attribute,SceGxmVertexStream *stream,
  const void *pointer,uint32_t first,uint32_t vertices,uintptr_t *begin,uintptr_t *end) {
@@ -583,7 +585,7 @@ static GLboolean rio_snapshot_streams_impl(program *p,SceGxmVertexAttribute *att
     if(gangstar_vertex_snapshot_failure)gangstar_vertex_snapshot_failure(1,(void *)begin,end-begin,limit,streams[i].stride,vertices);
     return GL_FALSE;
    }
-  }
+  } else if(!first && gangstar_static_stream && gangstar_static_stream(a,begin,end))continue;
   rio_vertex_merge_span(spans,&used,begin,end,1u<<i);
  }
  for(unsigned j=0;j<used;++j) {

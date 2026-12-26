@@ -1,4 +1,5 @@
 #ifdef GANGSTAR_PEDESTRIAN_NEAR_MIPS
+#include "gangstar_glq.h"
 #include "gangstar_texture_lod.h"
 #include "utils/logger.h"
 #include <stdint.h>
@@ -23,6 +24,7 @@ void gangstar_pedestrian_mips_uploaded(uintptr_t texture) {
     if (!rio_lod_pedestrian_name(name)) return;
     if (width != 512 || height != 512) return;
     unsigned state[4] = {0};
+    GANGSTAR_GL_SYNC();
     int applied = vglPedestrianNearMips(gl_name, 1, state);
     static unsigned reports;
     if (reports++ < 16)
@@ -40,6 +42,7 @@ void gangstar_pedestrian_mips_report(void) {
         if(n==4 && !memcmp(text,"256\n",4))mode=0;
         if(n==7 && !memcmp(text,"hybrid\n",7))mode=1;
     }
+    GANGSTAR_GL_SYNC();
     unsigned draws[2];vglPedestrianMipMode(mode,draws);
     l_warn("RIO_PED_MIP_MODE mode=%s previous_256_draws=%u previous_hybrid_draws=%u",
         mode?"hybrid":"256",draws[0],draws[1]);

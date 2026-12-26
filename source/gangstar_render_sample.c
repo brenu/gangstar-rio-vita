@@ -92,13 +92,14 @@ void gangstar_render_report(void) {
 
 #else
 // ABI stubs keep existing VitaGL weak callbacks valid without clock reads,
-// thread checks, counters, or per-draw diagnostic collection.
-uint64_t gangstar_vertex_copy_begin(void){return 0;}
-void gangstar_vertex_copy_end(uint64_t began){(void)began;}
+// thread checks, counters, or per-draw diagnostic collection. Weak: the draw
+// timing build (GANGSTAR_FUNC_TIMING_ZOOM=4) replaces them.
+__attribute__((weak)) uint64_t gangstar_vertex_copy_begin(void){return 0;}
+__attribute__((weak)) void gangstar_vertex_copy_end(uint64_t began){(void)began;}
 uint64_t gangstar_render_begin(unsigned kind,unsigned work){(void)kind;(void)work;return 0;}
 void gangstar_render_end(unsigned kind,uint64_t began){(void)kind;(void)began;}
-uint64_t gangstar_render_stage_clock(void){return 0;}
-void gangstar_render_stage_end(unsigned stage,uint64_t began){(void)stage;(void)began;}
+__attribute__((weak)) uint64_t gangstar_render_stage_clock(void){return 0;}
+__attribute__((weak)) void gangstar_render_stage_end(unsigned stage,uint64_t began){(void)stage;(void)began;}
 extern void vglGetRejectedDrawSetupStats(unsigned *) __attribute__((weak));
 #if defined(GANGSTAR_SELECTIVE_VERTEX_COPY) && !defined(GANGSTAR_RELEASE_BUILD)
 extern void vglGetSelectiveVertexStats(unsigned *,unsigned *,uint64_t *) __attribute__((weak));
