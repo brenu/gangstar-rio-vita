@@ -37,8 +37,11 @@ int gangstar_glq_is_worker(void);
 // on the worker when it runs, at once otherwise. Frame thread only.
 void gangstar_glq_call(void (*fn)(void *), void *argument);
 // GANGSTAR_GL_QUEUE_COMPARE: call once per frame after the swap. Switches the
-// queue on and off every two seconds and logs both frame times.
+// setups every second and logs frame times and what the queue did.
 void gangstar_glq_compare_frame(void);
+// While the worker draws: what the frame thread decided about that draw.
+int gangstar_glq_replay_settled(unsigned attribute);
+const uint16_t *gangstar_glq_replay_list(uint32_t *highest);
 /* The port's own vitaGL calls bypass the game's patched imports, so each must
  * wait for the worker first: put this before any gl or vgl call in port code. */
 #ifdef GANGSTAR_GL_QUEUE

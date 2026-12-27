@@ -1217,8 +1217,12 @@ static void preload_world_sources(uintptr_t manager) {
         // their reads cost 48-56 ms of 128-134 ms frames on a favela drive (20 Dec 2026).
         // Main-OBB {offset, size} of tank_sibmas.bdae, heli_apache.bdae and their door
         // animations; locations only.
+        // Then every pickup and checkpoint model (checkpoint_*.bdae, col_*.bdae): scripts load
+        // them on the frame thread while roaming, 3-8 ms of card each time (26 Dec 2026).
+        // Each group is one run of adjacent entries: 736 KiB and 266 KiB.
         static const uint32_t models[][2]={{919660186u,1381u},{919661567u,1381u},{964470423u,1477u},
-            {964471900u,1477u},{1743820586u,445978u},{2083426518u,303267u}};
+            {964471900u,1477u},{1743820586u,445978u},{2083426518u,303267u},
+            {992159113u,754076u},{1720426110u,272475u}};
         gangstar_archive_warm_entries(models,sizeof(models)/sizeof(*models));}
 #ifdef GANGSTAR_ATLAS_STREAMING
     // Resident placeholders for the district textures, read in the background.

@@ -89,7 +89,7 @@ extern void *_Znwj;
 #include "reimpl/egl.h"
 #include "reimpl/time64.h"
 #include "reimpl/asset_manager.h"
-#ifdef GANGSTAR_STATIC_BUFFERS
+#if defined(GANGSTAR_STATIC_BUFFERS) && !defined(GANGSTAR_GL_QUEUE)   // the queue puts it in front itself
 void gangstar_static_attrib_pointer(void);
 #define RIO_ATTRIB_POINTER gangstar_static_attrib_pointer
 #else
@@ -116,6 +116,16 @@ static void gangstar_delete_textures(GLsizei count, const GLuint *names) {
 #define RIO_DELETE_TEXTURES gangstar_delete_textures
 #else
 #define RIO_DELETE_TEXTURES glDeleteTextures
+#endif
+#ifdef GANGSTAR_SKIP_FLUSH
+/* The engine flushes at the end of every frame, right before the swap that
+ * submits it anyway. vitaGL answers by ending the GPU scene and opening
+ * another: a second full-screen pass, loaded and stored with nothing in it. */
+int gangstar_keep_flush;
+static void gangstar_flush(void) { if (gangstar_keep_flush) glFlush(); }
+#define RIO_FLUSH gangstar_flush
+#else
+#define RIO_FLUSH glFlush
 #endif
 static void *gangstar_egl_get_proc_address(const char *name) {
     if (!name) return NULL;
@@ -182,7 +192,14 @@ static ssize_t gangstar_profile_recv(int fd, void *buffer, size_t size, int flag
     gangstar_wait_end(RIO_WAIT_NET, began, (uintptr_t)__builtin_return_address(0), fd, 0, result, "recv");
     return result;
 }
-static int gangstar_usleep(useconds_t microseconds) {
+/* The engine's own locks wait with usleep(0), meaning "let the others run". Here
+ * that returned at once: a loader waiting for a street the frame thread had
+ * locked kept the frame thread's core to itself (same priority, and the frame
+ * thread may not move to another core), so the lock was never released and the
+ * game froze. On Android the call sleeps about 50 us. */
+atomic_uint gangstar_zero_sleeps;
+int gangstar_usleep(useconds_t microseconds) {
+    if (!microseconds) { atomic_fetch_add_explicit(&gangstar_zero_sleeps, 1, memory_order_relaxed); microseconds = 10; }
     uint64_t began = gangstar_wait_begin();
     int result = usleep(microseconds);
     gangstar_wait_end(RIO_WAIT_SLEEP, began, (uintptr_t)__builtin_return_address(0),
@@ -199,12 +216,18 @@ static int gangstar_nanosleep(const struct timespec *request, struct timespec *r
     return result;
 }
 /* Invalidate before mutations; existing filesystem behavior remains unchanged. */
-static int gangstar_index_mkdir(const char *p,mode_t m) { rio_loose_index_mutation(p);return mkdir(p,m); }
-static int gangstar_index_remove(const char *p) { rio_loose_index_mutation(p);return remove(p); }
-static int gangstar_index_unlink(const char *p) { rio_loose_index_mutation(p);return unlink(p); }
-static int gangstar_index_rmdir(const char *p) { rio_loose_index_mutation(p);return rmdir(p); }
+#ifdef GANGSTAR_SAVE_WRITER
+#include "gangstar_save_writer.h"
+#else
+#define rio_save_settle(path) ((void)0)
+#define rio_save_forget(path) ((void)0)
+#endif
+static int gangstar_index_mkdir(const char *p,mode_t m) { rio_loose_index_mutation(p);rio_save_forget(p);return mkdir(p,m); }
+static int gangstar_index_remove(const char *p) { rio_loose_index_mutation(p);rio_save_forget(p);return remove(p); }
+static int gangstar_index_unlink(const char *p) { rio_loose_index_mutation(p);rio_save_forget(p);return unlink(p); }
+static int gangstar_index_rmdir(const char *p) { rio_loose_index_mutation(p);rio_save_forget(p);return rmdir(p); }
 static int gangstar_index_rename(const char *a,const char *b) {
-    rio_loose_index_mutation(a);rio_loose_index_mutation(b);return rename(a,b);
+    rio_loose_index_mutation(a);rio_loose_index_mutation(b);rio_save_forget(a);rio_save_forget(b);return rename(a,b);
 }
 static FILE *gangstar_profile_fopen(const char *path, const char *mode) {
     uint64_t began = gangstar_wait_begin();
@@ -229,6 +252,7 @@ static int gangstar_profile_fstat(int fd, stat64_bionic *out) {
 }
 static int gangstar_profile_access(const char *path, int mode) {
     uint64_t began = gangstar_wait_begin();
+    rio_save_settle(path);
     int result = access(path, mode);
     gangstar_wait_end(RIO_WAIT_FILE, began, (uintptr_t)__builtin_return_address(0),
         0, 0, result, "access");
@@ -1237,7 +1261,7 @@ so_default_dynlib default_dynlib[] = {
         { "glEnableClientState", (uintptr_t)&glEnableClientState },
         { "glEnableVertexAttribArray", (uintptr_t)&glEnableVertexAttribArray },
         { "glFinish", (uintptr_t)&glFinish },
-        { "glFlush", (uintptr_t)&glFlush },
+        { "glFlush", (uintptr_t)&RIO_FLUSH },
         { "glFogf", (uintptr_t)&glFogf },
         { "glFogfv", (uintptr_t)&glFogfv },
         { "glFogx", (uintptr_t)&glFogx },

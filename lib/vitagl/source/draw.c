@@ -361,6 +361,8 @@ void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei prim
 	restore_polygon_mode(gxm_p);
 }
 
+extern const uint16_t *gangstar_kept_list(const uint16_t *, unsigned, uint32_t *) __attribute__((weak)); // A copy already in GPU memory, or NULL
+extern void gangstar_index_source(const uint16_t *, unsigned) __attribute__((weak)); // Timing builds only
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_indices) {
 	THREAD_SAFE()
 
@@ -429,8 +431,14 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *gl_in
   * The copied buffer and the vertex count are exactly what both passes gave. */
  GLboolean rio_indices_in_gpu = GL_FALSE;
  if (cur_program && type == GL_UNSIGNED_SHORT && !gpu_buf && !prim_is_non_native && count > 0 && !rio_vertex_count) {
-  uint16_t *copy = gpu_alloc_mapped_temp(count * sizeof(uint16_t));
-  if (copy) {
+  if (gangstar_index_source) gangstar_index_source(src, (unsigned)count);
+  uint32_t rio_kept_highest;
+  const uint16_t *rio_kept = gangstar_kept_list ? gangstar_kept_list(src, (unsigned)count, &rio_kept_highest) : NULL;
+  uint16_t *copy = rio_kept ? NULL : gpu_alloc_mapped_temp(count * sizeof(uint16_t));
+  if (rio_kept) {
+   rio_vertex_count = rio_kept_highest + 1;
+   src = (uint16_t *)rio_kept; rio_indices_in_gpu = GL_TRUE;
+  } else if (copy) {
    rio_vertex_count = rio_index_copy_max16(copy, src, (size_t)count) + 1;
    src = copy; rio_indices_in_gpu = GL_TRUE;
   }

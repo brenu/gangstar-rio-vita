@@ -165,7 +165,16 @@ void gangstar_thread_census_register(SceUID id) {
     unsigned i = atomic_fetch_add(&census_count, 1);
     if (i < GANGSTAR_CENSUS_THREADS) census_ids[i] = id; else atomic_store(&census_count, GANGSTAR_CENSUS_THREADS);
 }
+unsigned gangstar_thread_census_ids(SceUID *out, unsigned room) {
+    unsigned n = atomic_load(&census_count);
+    if (n > GANGSTAR_CENSUS_THREADS) n = GANGSTAR_CENSUS_THREADS;
+    if (n > room) n = room;
+    memcpy(out, census_ids, n * sizeof(*out));
+    return n;
+}
 void gangstar_thread_census_report(unsigned frames) {
+    extern atomic_uint gangstar_zero_sleeps;
+    l_warn("RIO_LOCK_WAITS zero_sleeps=%u", atomic_exchange(&gangstar_zero_sleeps, 0));
     unsigned n = atomic_load(&census_count);
     if (n > GANGSTAR_CENSUS_THREADS) n = GANGSTAR_CENSUS_THREADS;
     for (unsigned i = 0; i < n; ++i) {

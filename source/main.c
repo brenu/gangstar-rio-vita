@@ -55,12 +55,29 @@ void gangstar_heap_diag_report(unsigned frame);
 void gangstar_audio_report(void);
 void gangstar_audio_output_report(void);
 
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+static volatile unsigned perf_pool_free[2];   // KiB
+static void perf_note_pools(void *unused) {
+    (void)unused;
+    perf_pool_free[0] = (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024); perf_pool_free[1] = (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024);
+}
+#ifndef GANGSTAR_GL_QUEUE
+#define gangstar_glq_call(fn, argument) fn(argument)
+#endif
+#endif
 static int gangstar_main(void) {
     soloader_init_all();
     gangstar_save_startup();
     gangstar_archive_init();
 #ifdef GANGSTAR_LOOSE_PATH_INDEX
-    l_info("RIO_LOOSE_INDEX startup_absent=%u",rio_loose_index_init(DATA_PATH));
+    // Not inside the log call: release builds drop l_info together with its arguments.
+#ifdef GANGSTAR_SAVE_WRITER
+    { void rio_save_writer_root(const char *); rio_save_writer_root(DATA_PATH "saves/"); }
+    { void rio_save_prime(void); rio_save_prime(); }
+#endif
+    unsigned startup_absent=rio_loose_index_init(DATA_PATH);
+    l_info("RIO_LOOSE_INDEX startup_absent=%u",startup_absent);
+    (void)startup_absent;
     int overrides_error=0;
     unsigned overrides=rio_loose_index_init_overrides("../Documents/",&overrides_error);
     l_info("RIO_LOOSE_INDEX overrides_absent=%u opendir_errno=%d",overrides,overrides_error);
@@ -239,7 +256,7 @@ static int gangstar_main(void) {
 #ifdef GANGSTAR_REPEAT_CENSUS
         { void gangstar_repeat_census_frame(void); gangstar_repeat_census_frame(); }
 #endif
-#ifndef GANGSTAR_RELEASE_BUILD
+#if !defined(GANGSTAR_RELEASE_BUILD) || (defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5)
         { void gangstar_script_trace_frame(unsigned); gangstar_script_trace_frame(frame); }
 #endif
 #ifdef GANGSTAR_SCRIPT_PACING
@@ -268,6 +285,19 @@ static int gangstar_main(void) {
 #ifndef GANGSTAR_RELEASE_BUILD
         uint64_t step_begin = sceKernelGetProcessTimeWide();
 #endif
+#ifdef GANGSTAR_RELEASE_PERF_LOG
+        { void gangstar_freeze_note_frame(void); gangstar_freeze_note_frame(); }
+#endif
+#ifdef GANGSTAR_HEAP_CHECK
+        { void gangstar_heap_check_frame(void); gangstar_heap_check_frame(); }
+#endif
+#ifdef GANGSTAR_TEST_SPOT
+        { void gangstar_test_spot_frame(int);
+          gangstar_test_spot_frame(perf_state_machine && perf_is_gameplay && perf_is_gameplay(perf_state_machine())); }
+#endif
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+        { extern uint64_t rio_step_began; rio_step_began = sceKernelGetProcessTimeWide(); }
+#endif
         step(&jni, game_class);
         gangstar_jni_strings_frame_end();
 
@@ -290,7 +320,17 @@ static int gangstar_main(void) {
                 uint64_t d = now - last_end;
                 if (d > worst) worst = d;
                 over50 += d > 50000; over100 += d > 100000; ++frames;
+#ifdef GANGSTAR_FUNC_TIMING
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+                { extern unsigned rio_frame_before, rio_frame_swap, rio_frame_after_report; extern uint64_t rio_step_began;
+                  rio_frame_before = (unsigned)(rio_step_began - last_end); rio_frame_swap = (unsigned)(now - perf_swap_begin); rio_frame_after_report = frames == 1; }
+#endif
+                { void gangstar_func_timing_frame(unsigned); gangstar_func_timing_frame((unsigned)d); }
+#endif
                 if (perf_state_machine && perf_is_gameplay && perf_is_gameplay(perf_state_machine())) ++gameplay_frames;
+#ifdef GANGSTAR_AB
+                { void gangstar_ab_frame(int); gangstar_ab_frame(perf_state_machine && perf_is_gameplay && perf_is_gameplay(perf_state_machine())); }
+#endif
             } else window_begin = now;
             last_end = now;
             if (now - window_begin >= 5000000 && frames) {
@@ -301,20 +341,62 @@ static int gangstar_main(void) {
                 struct mallinfo heap = mallinfo();
                 SceKernelFreeMemorySizeInfo kernel = {.size = sizeof(kernel)};
                 sceKernelGetFreeMemorySize(&kernel);
-                GANGSTAR_GL_SYNC();   // vglMemFree walks vitaGL's pools
+                // vglMemFree walks vitaGL's pools: the GL worker looks, in its turn. Waiting for
+                // it here made this report itself a 16 ms hitch. So the figures are one report old.
+                gangstar_glq_call(perf_note_pools, NULL);
+                {   // Where this was, so that a slow place found while playing can be measured again.
+                    const uintptr_t player = perf_state_machine && perf_is_gameplay && perf_is_gameplay(perf_state_machine()) ? *(uintptr_t *)(so_mod.text_base + 0x101fb68u) : 0;   // Player::s_player
+                    const uintptr_t cameras = player ? ((uintptr_t (*)(void))(so_mod.text_base + 0x50153cu))() : 0;   // CameraManager::getInstance
+                    const uintptr_t follow = cameras ? *(uintptr_t *)(cameras + 12) : 0;
+                    if (follow) {
+                        float at[3]; const float *camera = (const float *)(follow + 8);
+                        ((void (*)(float *, uintptr_t))*(void **)(*(uintptr_t *)player + 0x6c))(at, player);   // Character::GetPosition
+                        l_warn("RIO_PLACE player=%d,%d,%d camera=%d,%d,%d", (int)at[0], (int)at[1], (int)at[2], (int)camera[0], (int)camera[1], (int)camera[2]);
+                    }
+                }
                 l_warn("RIO_PERF_RELEASE frames=%u fps=%u.%u frame_us=%u worst_us=%u over50ms=%u over100ms=%u "
                     "swap_us=%u heap_used_k=%u heap_free_k=%u user_free_k=%u vram_free_k=%u vglram_free_k=%u gameplay_frames=%u arm_mhz=%d",
                     frames, fps10 / 10, fps10 % 10, (unsigned)(span / frames), (unsigned)worst, over50, over100,
                     (unsigned)(swap_total / frames),
                     (unsigned)heap.uordblks / 1024, (unsigned)heap.fordblks / 1024, kernel.size_user / 1024,
-                    (unsigned)(vglMemFree(VGL_MEM_VRAM) / 1024), (unsigned)(vglMemFree(VGL_MEM_RAM) / 1024), gameplay_frames,
+                    (unsigned)perf_pool_free[0], (unsigned)perf_pool_free[1], gameplay_frames,
                     scePowerGetArmClockFrequency());
                 { void gangstar_thread_census_report(unsigned); gangstar_thread_census_report(frames); }
+#ifdef GANGSTAR_NAME_INDEX
+                { void gangstar_name_index_report(void); gangstar_name_index_report(); }
+                { void gangstar_stdio_lock_counts(unsigned *, unsigned *); unsigned files, at_once; gangstar_stdio_lock_counts(&files, &at_once);
+                  l_warn("RIO_STDIO_LOCK opened=%u at_once=%u", files, at_once); }
+#endif
+#ifdef GANGSTAR_LOOSE_PATH_INDEX
+                { RioLooseIndexStats loose = rio_loose_index_stats();
+                  l_warn("RIO_LOOSE_INDEX absent=%u skipped=%u invalidations=%u", loose.absent, loose.hits, loose.invalidations); }
+#endif
 #ifdef GANGSTAR_GL_QUEUE
                 gangstar_glq_report(frames);
 #endif
 #ifdef GANGSTAR_PHYSICS_WALK
                 { void gangstar_physics_walk_report(unsigned); gangstar_physics_walk_report(frames); }
+#endif
+#ifdef GANGSTAR_OCCLUSION
+                { void gangstar_occlusion_report(unsigned); gangstar_occlusion_report(frames); }
+#endif
+#ifdef GANGSTAR_ANIM_WALK
+                { void gangstar_anim_walk_report(unsigned); gangstar_anim_walk_report(frames); }
+#endif
+#ifdef GANGSTAR_KEPT_LISTS
+                { void gangstar_kept_lists_report(unsigned); gangstar_kept_lists_report(frames); }
+#endif
+#ifdef GANGSTAR_MATERIAL_COPY
+                { void gangstar_material_copy_report(unsigned); gangstar_material_copy_report(frames); }
+#endif
+#ifdef GANGSTAR_TEXT_CACHE
+                { void gangstar_text_cache_report(unsigned); gangstar_text_cache_report(frames); }
+#endif
+#ifdef GANGSTAR_SKY_VIEW
+                { void gangstar_sky_view_report(unsigned); gangstar_sky_view_report(frames); }
+#endif
+#ifdef GANGSTAR_HIDDEN_CHECK
+                { void gangstar_hidden_check_report(unsigned); gangstar_hidden_check_report(frames); }
 #endif
 #ifdef GANGSTAR_STATIC_BUFFERS
                 { void gangstar_static_buffers_report(unsigned); gangstar_static_buffers_report(frames); }
@@ -352,6 +434,14 @@ static int gangstar_main(void) {
                                 (unsigned)((info.runClocks - main_clocks) / frames), p - main_preempts);
                         main_clocks = info.runClocks; main_preempts = p;
                     }
+#ifdef GANGSTAR_GL_QUEUE
+                    static uint64_t worker_clocks; SceKernelThreadInfo worker = {.size = sizeof(worker)};
+                    int gangstar_glq_thread(void); const int worker_id = gangstar_glq_thread();
+                    if (worker_id > 0 && sceKernelGetThreadInfo(worker_id, &worker) >= 0) {
+                        if (worker_clocks) l_warn("RIO_THREAD_CPU name=graphics run_us_per_frame=%u", (unsigned)((worker.runClocks - worker_clocks) / frames));
+                        worker_clocks = worker.runClocks;
+                    }
+#endif
                 }
                 window_begin = now; frames = over50 = over100 = gameplay_frames = 0; worst = 0; swap_total = 0;
             }
@@ -580,6 +670,9 @@ int main(void) {
     gangstar_lightmap_pool_init();
     gangstar_spill_init();
     int result = gangstar_main();
+#ifdef GANGSTAR_SAVE_WRITER
+    { int rio_save_finish(unsigned); rio_save_finish(5000); }
+#endif
     gangstar_log_finish();
     sceKernelExitProcess(result);
     return result;

@@ -3,9 +3,11 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <malloc.h>
+#include <stdlib.h>
 
 /* ---------------------------------------------------------------- platform */
 #ifdef GLQ_HOST_TEST
+#define gangstar_glq_is_frame_thread() 1
 #include <pthread.h>
 #include <semaphore.h>
 #include <unistd.h>
@@ -51,6 +53,16 @@ void glq_test_bind_buffer(GLenum target, GLuint buffer);
 void glq_test_attrib_pointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
 #define extra_range glq_test_extra_range
 #define scratch_ranges glq_test_scratch_ranges
+int glq_test_settled(unsigned attribute, uintptr_t begin, uintptr_t end);
+const uint16_t *glq_test_kept_list(const uint16_t *from, unsigned count, uint32_t *highest);
+#define settled_stream glq_test_settled
+#define settled_memory(p) ((p) >= glq_test_settled_begin && (p) < glq_test_settled_end)
+static uintptr_t glq_test_settled_begin, glq_test_settled_end;
+#define kept_list glq_test_kept_list
+void glq_test_texture_deleted(GLsizei n, const GLuint *names);
+void glq_test_texture_uploaded(GLenum format, uint32_t bytes, const void *data, GLuint bound);
+#define texture_deleted glq_test_texture_deleted
+#define texture_uploaded glq_test_texture_uploaded
 #define direct_bind_buffer glq_test_bind_buffer
 #define direct_attrib_pointer glq_test_attrib_pointer
 #else
@@ -85,13 +97,39 @@ void gangstar_vertex_scratch_late_report(unsigned frames);
 #define scratch_pin gangstar_vertex_scratch_pin
 #define scratch_release_late gangstar_vertex_scratch_release_late
 #define scratch_ranges gangstar_vertex_scratch_ranges
+#ifdef GANGSTAR_STATIC_BUFFERS
+int gangstar_static_stream(unsigned attribute, uintptr_t begin, uintptr_t end);
+void gangstar_static_attrib_pointer(void);
+int gangstar_static_memory(uintptr_t p);
+#define settled_stream gangstar_static_stream
+#define settled_memory gangstar_static_memory
+#else
+#define settled_stream(attribute, begin, end) 0
+#define settled_memory(p) 0
+#endif
+#ifdef GANGSTAR_KEPT_LISTS
+const uint16_t *gangstar_kept_list(const uint16_t *from, unsigned count, uint32_t *highest);
+#define kept_list gangstar_kept_list
+#else
+#define kept_list(from, count, highest) NULL
+#endif
+#ifdef GANGSTAR_ATLAS_STREAMING
+void gangstar_atlas_stream_deleted(int count, const unsigned *names);
+void gangstar_atlas_stream_uploaded(unsigned level, unsigned format, uint32_t bytes, const void *data, unsigned bound);
+#define texture_deleted(n, names) gangstar_atlas_stream_deleted((int)(n), (const unsigned *)(names))
+#define texture_uploaded(format, bytes, data, bound) gangstar_atlas_stream_uploaded(0, format, bytes, data, bound)
+#else
+#define texture_deleted(n, names) ((void)0)
+#define texture_uploaded(format, bytes, data, bound) ((void)0)
+#endif
 #define direct_bind_buffer glBindBuffer
 #define direct_attrib_pointer glVertexAttribPointer
 #endif
 
 /* -------------------------------------------------------------------- ring */
 #ifndef GLQ_WAKE_BATCH
-#define GLQ_WAKE_BATCH 64u
+#define GLQ_WAKE_BATCH 256u
+#define GLQ_DRAW_WEIGHT 16u
 #endif
 #ifndef GLQ_SPIN_ROUNDS
 #define GLQ_SPIN_ROUNDS 4000u     // polls before the worker sleeps (~tens of microseconds)
@@ -110,20 +148,32 @@ static uint32_t ring_bytes = GLQ_RING_BYTES;   // changed only while the ring is
 #else
 #define ring_bytes GLQ_RING_BYTES
 #endif
-enum { KIND_CALL, KIND_DRAW, KIND_SWAP };
+enum { KIND_PAD, KIND_CALL, KIND_DRAW, KIND_SWAP };
 typedef uintptr_t Word;     // one argument: pointer-sized (32-bit on the Vita)
 typedef void (*Call6)(Word, Word, Word, Word, Word, Word);
-enum { SIG_WORDS, SIG_F2, SIG_F4, SIG_U_F4 };   // float arguments replay through typed calls
-typedef struct {
+enum { SIG_WORDS, SIG_F2, SIG_F4, SIG_U_F4, SIG_U2_F };   // float arguments replay through typed calls
+static inline uint32_t align8(uint32_t n) { return (n + 7u) & ~7u; }
+typedef struct {             // starts every record
     uint32_t bytes;          // whole record, 8-byte multiple
     uint8_t kind, sig;
-    uint16_t nremap;
-    int16_t data_arg;        // argument replaced by the data address, or -1
-    uint16_t index_arg;      // for draws: argument holding client indices (or 0xffff)
+    int8_t data_arg;         // argument replaced by the data address, or -1
+    uint8_t nargs;
+} Head;
+typedef struct {             // a state call: only what it needs, as there are over a thousand a frame
+    Head h;
+    uintptr_t fn;
+    Word args[];             // then its data, if any, on the next 8 bytes
+} Call;
+typedef struct {             // a draw
+    Head h;
+    uint32_t nremap;
     uint32_t data_offset;    // from the record start
     uintptr_t fn;
     Word args[6];
     uint32_t array_binding;  // draws: GL_ARRAY_BUFFER binding when recorded
+    uint32_t settled;        // draws: attributes the GPU may read where they are
+    const uint16_t *list;    // draws: triangle list already in GPU memory, or NULL
+    uint32_t highest, pad;   // its highest vertex
 #ifdef GLQ_VERIFY
     struct { uintptr_t begin; uint32_t bytes, hash; } check[4];   // vertices left in place
     uint32_t nchecks, pad2;
@@ -137,19 +187,22 @@ typedef struct {             // draws: one remapped attribute
     int32_t offset;              // the pointer's copy, from the record start
 } Remap;
 
+#define CALL_BYTES(nargs) align8((uint32_t)(sizeof(Call) + (nargs) * sizeof(Word)))
 static uint8_t *ring;
+_Static_assert(sizeof(Head) == 8 && !(sizeof(Record) & 7), "records are multiples of 8 bytes, so a pad always fits");
 static _Atomic GlqThread worker_id;
 static _Atomic uint32_t written, consumed;     // byte counters, wrap at 2^32
 static _Atomic int sleeping, running_flag, stop_flag;
 static _Atomic uint32_t frames_submitted, frames_done;
 static struct {
-    uint64_t records, draws, copied_bytes, drains, sync_draws, waits_full, waits_frame, wakes, stable_in_place;
+    uint64_t records, draws, copied_bytes, drains, sync_draws, waits_full, waits_frame, wakes, stable_in_place, settled, lists;
 } stats;
 #if defined(GANGSTAR_RELEASE_PERF_LOG) && !defined(GLQ_HOST_TEST)
 #define GLQ_STATS 1      // where the queue's time goes, per frame, in the release fps log
 #include <psp2/kernel/processmgr.h>
 static struct { uint64_t drain, full, frame, record; } spent;   // frame thread
 static _Atomic uint32_t worker_busy;                            // the GL calls themselves
+static _Atomic uint32_t worker_awake;                           // from finding work until there is none
 static struct { uint64_t us; unsigned calls; } drained_by[129]; // per synchronous function; last = other callers
 static const char *drained_name[129];
 static unsigned drained_index(uintptr_t return_address);
@@ -158,12 +211,24 @@ static unsigned drained_index(uintptr_t return_address);
 #else
 #define TIMED(field, code) do { code; } while (0)
 #endif
+#if defined(GLQ_PARTS) && defined(GLQ_STATS)
+enum { PART_LATE, PART_LIST, PART_CLASSIFY, PART_SETTLED, PART_HIGHEST, PART_RESERVE, PART_COPY, PART_COMMIT, PART_PIN, PART_CALLS, PARTS };
+static uint64_t part_us[PARTS]; static unsigned call_count;
+#define PART(which, code) do { uint64_t began_ = CLOCK(); code; part_us[PART_##which] += CLOCK() - began_; } while (0)
+#else
+#define PART(which, code) do { code; } while (0)
+#endif
 static unsigned unannounced;   // records committed since the worker was last told
 
-static inline uint32_t ring_used(void) { return atomic_load_explicit(&written, memory_order_relaxed) - atomic_load_explicit(&consumed, memory_order_acquire); }
+/* Ordered memory accesses are slow on this CPU while the other core is busy,
+ * and there are over a thousand records a frame: both sides keep a plain copy
+ * of their position, and publish it once per batch. */
+static uint32_t recorded, seen_consumed;       // frame thread only
+static inline uint32_t ring_used(void) { return recorded - (seen_consumed = atomic_load_explicit(&consumed, memory_order_acquire)); }
 
 static void wake_worker(void) {
     unannounced = 0;
+    atomic_store_explicit(&written, recorded, memory_order_release);
     // Order the published `written` before reading `sleeping` (the worker does
     // the reverse), so a worker going to sleep cannot miss this work.
     atomic_thread_fence(memory_order_seq_cst);
@@ -173,39 +238,33 @@ static void wake_worker(void) {
 }
 
 // Reserve a record of `bytes` (8-byte multiple) contiguous in the ring.
-static Record *reserve(uint32_t bytes) {
+static void *reserve(uint32_t bytes) {
     for (;;) {
-        uint32_t w = atomic_load_explicit(&written, memory_order_relaxed);
+        const uint32_t w = recorded;
         uint32_t offset = w & (ring_bytes - 1), tail = ring_bytes - offset;
         uint32_t needed = bytes + (tail < bytes ? tail : 0);
-        if (ring_bytes - ring_used() > needed) {
+        if (ring_bytes - (w - seen_consumed) > needed || ring_bytes - ring_used() > needed) {
             if (tail < bytes) {
                 // Records never wrap: skip the end of the ring.
-                if (tail >= sizeof(Record)) {
-                    Record *pad = (Record *)(ring + offset);
-                    memset(pad, 0, sizeof(*pad));
-                    pad->bytes = tail; pad->kind = KIND_CALL; pad->data_arg = -1;   // fn 0: skipped
-                }
-                atomic_store_explicit(&written, w + tail, memory_order_release);
+                *(Head *)(ring + offset) = (Head){.bytes = tail, .kind = KIND_PAD};
+                recorded = w + tail;
                 continue;
             }
-            Record *r = (Record *)(ring + offset);
-            memset(r, 0, sizeof(*r));
-            r->bytes = bytes; r->data_arg = -1; r->index_arg = 0xffff;
-            return r;
+            return ring + offset;
         }
         ++stats.waits_full;
         TIMED(full, wake_worker(); glq_sleep(50));
     }
 }
-static void commit(Record *r) {
+static void commit(const Head *r) {
     ++stats.records;
     unsigned kind = r->kind;
-    atomic_store_explicit(&written, atomic_load_explicit(&written, memory_order_relaxed) + r->bytes, memory_order_release);
-    // State calls batch up; a draw, a swap or a full batch hands work over.
-    if (kind != KIND_CALL || ++unannounced >= GLQ_WAKE_BATCH) wake_worker();
+    recorded += r->bytes;
+    // Handing work over waits for this core's writes and may wake a thread. The
+    // worker has time to spare: a few draws at once, and always the swap.
+    unannounced += kind == KIND_DRAW ? GLQ_DRAW_WEIGHT : 1u;
+    if (kind == KIND_SWAP || unannounced >= GLQ_WAKE_BATCH) wake_worker();
 }
-static inline uint32_t align8(uint32_t n) { return (n + 7u) & ~7u; }
 static inline float ffrom(Word w) { uint32_t u = (uint32_t)w; float f; memcpy(&f, &u, 4); return f; }
 
 enum { MEM_STABLE, MEM_BLOCK, MEM_STACK, MEM_UNKNOWN };
@@ -242,27 +301,48 @@ static void verify(const Record *r) {
 #define verify(r) ((void)0)
 #endif
 /* ------------------------------------------------------------------ replay */
-static void execute(Record *r) {
-    if (r->kind == KIND_CALL && !r->fn) return;   // padding at the ring's end
-    Word a[6];
-    memcpy(a, r->args, sizeof(a));
-    uint8_t *base = (uint8_t *)r;
-    if (r->data_arg >= 0) a[r->data_arg] = (Word)(base + r->data_offset);
-    if (r->kind == KIND_SWAP) {
-        ((void (*)(void))r->fn)();
+/* vitaGL asks these while the worker draws: the frame thread already decided,
+ * when it recorded the draw, because only it knows what the engine is doing. */
+static struct { uint32_t settled, highest; const uint16_t *list; } replaying;
+int gangstar_glq_replay_settled(unsigned attribute) { return replaying.settled >> attribute & 1; }
+const uint16_t *gangstar_glq_replay_list(uint32_t *highest) { *highest = replaying.highest; return replaying.list; }
+static void execute_call(const Call *c) {
+    const Word *a = c->args; const uintptr_t fn = c->fn; Word with_data[6];
+    if (c->h.data_arg >= 0) {
+        memcpy(with_data, a, c->h.nargs * sizeof(Word));
+        with_data[c->h.data_arg] = (Word)((const uint8_t *)c + CALL_BYTES(c->h.nargs));
+        a = with_data;
+    }
+    switch (c->h.sig) {
+    case SIG_F2: ((void (*)(float, float))fn)(ffrom(a[0]), ffrom(a[1])); return;
+    case SIG_F4: ((void (*)(float, float, float, float))fn)(ffrom(a[0]), ffrom(a[1]), ffrom(a[2]), ffrom(a[3])); return;
+    case SIG_U2_F: ((void (*)(unsigned, unsigned, float))fn)((unsigned)a[0], (unsigned)a[1], ffrom(a[2])); return;
+    case SIG_U_F4: ((void (*)(unsigned, float, float, float, float))fn)((unsigned)a[0], ffrom(a[1]), ffrom(a[2]), ffrom(a[3]), ffrom(a[4])); return;
+    }
+    switch (c->h.nargs) {
+    case 0: ((void (*)(void))fn)(); return;
+    case 1: ((void (*)(Word))fn)(a[0]); return;
+    case 2: ((void (*)(Word, Word))fn)(a[0], a[1]); return;
+    case 3: ((void (*)(Word, Word, Word))fn)(a[0], a[1], a[2]); return;
+    case 4: ((void (*)(Word, Word, Word, Word))fn)(a[0], a[1], a[2], a[3]); return;
+    case 5: ((void (*)(Word, Word, Word, Word, Word))fn)(a[0], a[1], a[2], a[3], a[4]); return;
+    default: ((Call6)fn)(a[0], a[1], a[2], a[3], a[4], a[5]); return;
+    }
+}
+static void execute(Head *h) {
+    if (h->kind == KIND_PAD) return;   // the ring's end
+    if (h->kind == KIND_CALL) { execute_call((const Call *)h); return; }
+    if (h->kind == KIND_SWAP) {
+        execute_call((const Call *)h);
         atomic_fetch_add_explicit(&frames_done, 1, memory_order_release);
         glq_signal(FRAME);
         return;
     }
-    if (r->kind == KIND_CALL) {
-        if (!r->fn) return;
-        switch (r->sig) {
-        case SIG_F2: ((void (*)(float, float))r->fn)(ffrom(a[0]), ffrom(a[1])); return;
-        case SIG_F4: ((void (*)(float, float, float, float))r->fn)(ffrom(a[0]), ffrom(a[1]), ffrom(a[2]), ffrom(a[3])); return;
-        case SIG_U_F4: ((void (*)(unsigned, float, float, float, float))r->fn)((unsigned)a[0], ffrom(a[1]), ffrom(a[2]), ffrom(a[3]), ffrom(a[4])); return;
-        default: ((Call6)r->fn)(a[0], a[1], a[2], a[3], a[4], a[5]); return;
-        }
-    }
+    Record *r = (Record *)h;
+    Word a[6];
+    memcpy(a, r->args, sizeof(a));
+    uint8_t *base = (uint8_t *)r;
+    if (h->data_arg >= 0) a[h->data_arg] = (Word)(base + r->data_offset);
     Remap *remap = (Remap *)(base + sizeof(Record));
     verify(r);
     if (r->nremap) {
@@ -271,7 +351,9 @@ static void execute(Record *r) {
             direct_attrib_pointer(remap[i].index, remap[i].size, remap[i].type, remap[i].normalized, remap[i].stride, base + remap[i].offset);
         if (r->array_binding) direct_bind_buffer(GL_ARRAY_BUFFER, r->array_binding);
     }
+    replaying.settled = r->settled; replaying.list = r->list; replaying.highest = r->highest;
     ((Call6)r->fn)(a[0], a[1], a[2], a[3], a[4], a[5]);
+    replaying.settled = 0; replaying.list = NULL;
     verify(r);   // vitaGL has copied them by now
     if (r->nremap) {
         // Later draws must not see the copies: restore the engine's pointers.
@@ -285,43 +367,60 @@ static void execute(Record *r) {
 static void *worker(void *unused) {
     (void)unused;
     worker_id = glq_thread_id();
+#ifdef GLQ_STATS
+    uint64_t awake = 0;
+#endif
+    uint32_t c = atomic_load_explicit(&consumed, memory_order_relaxed);
     for (;;) {
-        uint32_t c = atomic_load_explicit(&consumed, memory_order_relaxed);
-        if (c == atomic_load_explicit(&written, memory_order_acquire)) {
+        uint32_t limit = atomic_load_explicit(&written, memory_order_acquire);
+        if (c == limit) {
             if (atomic_load(&stop_flag)) return NULL;
+#ifdef GLQ_STATS
+            if (awake) { atomic_fetch_add_explicit(&worker_awake, (uint32_t)(CLOCK() - awake), memory_order_relaxed); awake = 0; }
+#endif
             // The frame thread records in bursts: poll briefly before sleeping.
             unsigned spin = 0;
-            while (spin < GLQ_SPIN_ROUNDS && c == atomic_load_explicit(&written, memory_order_acquire)) ++spin;
+            while (spin < GLQ_SPIN_ROUNDS && c == atomic_load_explicit(&written, memory_order_relaxed)) ++spin;
             if (spin < GLQ_SPIN_ROUNDS) continue;
             atomic_store_explicit(&sleeping, 1, memory_order_seq_cst);
             if (c != atomic_load_explicit(&written, memory_order_seq_cst)) { atomic_store(&sleeping, 0); continue; }
             glq_wait(WAKE);
             continue;
         }
-        uint32_t offset = c & (ring_bytes - 1), tail = ring_bytes - offset;
-        if (tail < sizeof(Record)) { atomic_store_explicit(&consumed, c + tail, memory_order_release); continue; }
-        Record *r = (Record *)(ring + offset);
-        uint32_t bytes = r->bytes;
 #ifdef GLQ_STATS
-        uint64_t began = r->kind == KIND_CALL ? 0 : CLOCK();   // draws and swaps; state calls are timed by count
+        if (!awake) awake = CLOCK();
 #endif
-        execute(r);
+        while (c != limit) {
+            Head *r = (Head *)(ring + (c & (ring_bytes - 1)));
+            const uint32_t bytes = r->bytes; const unsigned kind = r->kind;
 #ifdef GLQ_STATS
-        if (began) atomic_fetch_add_explicit(&worker_busy, (uint32_t)(CLOCK() - began), memory_order_relaxed);
+            uint64_t began = kind < KIND_DRAW ? 0 : CLOCK();   // draws and swaps; state calls are timed by count
 #endif
-        atomic_store_explicit(&consumed, c + bytes, memory_order_release);
+            if (kind == KIND_SWAP) atomic_store_explicit(&consumed, c, memory_order_release);
+            execute(r);
+#ifdef GLQ_STATS
+            if (began) atomic_fetch_add_explicit(&worker_busy, (uint32_t)(CLOCK() - began), memory_order_relaxed);
+#endif
+            c += bytes;
+            if (kind != KIND_CALL) atomic_store_explicit(&consumed, c, memory_order_release);
+        }
+        atomic_store_explicit(&consumed, c, memory_order_release);
     }
 }
 
 /* ------------------------------------------------------------- frame side */
 static struct {
     GLuint array_buffer, element_buffer;
+    GLuint texture[16]; unsigned unit; GLint row_length;   // bound 2D textures
     struct { uint8_t enabled, size, normalized; GLenum type; GLsizei stride; uintptr_t pointer; GLuint buffer; } attrib[GLQ_MAX_ATTRIBS];
 } shadow;
 
 uint32_t gangstar_glq_consumed(void) { return atomic_load_explicit(&consumed, memory_order_acquire); }
 int gangstar_glq_running(void) { return atomic_load_explicit(&running_flag, memory_order_acquire); }
 
+#ifdef GLQ_STATS
+struct { unsigned us, calls, longest; const char *by; uintptr_t at; unsigned copy_us, copy_kb; } gangstar_glq_waited;   // this frame; the frame timer reads and clears it
+#endif
 void gangstar_glq_drain(void) {
     if (!gangstar_glq_running()) return;
     if (glq_thread_id() == worker_id) return;   // waiting for itself would never end; its own GL calls are in order
@@ -329,11 +428,14 @@ void gangstar_glq_drain(void) {
 #ifdef GLQ_STATS
     uint64_t began = CLOCK();
 #endif
-    while (ring_used()) { wake_worker(); glq_sleep(20); }
+    if (gangstar_glq_is_frame_thread()) { while (ring_used()) { wake_worker(); glq_sleep(20); } }
+    // Another thread may not touch the frame thread's position; it waits for what has been handed over.
+    else while (atomic_load(&written) != atomic_load(&consumed)) { if (atomic_exchange(&sleeping, 0)) glq_signal(WAKE); glq_sleep(20); }
 #ifdef GLQ_STATS
     uint64_t us = CLOCK() - began;
     unsigned by = drained_index((uintptr_t)__builtin_return_address(0));
     spent.drain += us; drained_by[by].us += us; ++drained_by[by].calls;
+    if (gangstar_glq_is_frame_thread()) { gangstar_glq_waited.us += (unsigned)us; ++gangstar_glq_waited.calls; if (us > gangstar_glq_waited.longest) { gangstar_glq_waited.longest = (unsigned)us; gangstar_glq_waited.by = by < 128 ? drained_name[by] : "port"; gangstar_glq_waited.at = (uintptr_t)__builtin_return_address(0); } }
 #endif
 }
 
@@ -345,20 +447,29 @@ int gangstar_glq_owns(uintptr_t address, uintptr_t *end) {
 
 // Records a call whose arguments are plain words.
 static void record_call_sig(uintptr_t fn, const Word *args, unsigned count, int sig) {
-    Record *r = reserve(sizeof(Record));
-    r->fn = fn; r->sig = (uint8_t)sig; memcpy(r->args, args, count * sizeof(Word));
-    commit(r);
+#if defined(GLQ_PARTS) && defined(GLQ_STATS)
+    const int sampled = !(call_count++ & 15); const uint64_t began = sampled ? CLOCK() : 0;
+#endif
+    const uint32_t bytes = CALL_BYTES(count);
+    Call *r = reserve(bytes);
+    r->h = (Head){bytes, KIND_CALL, (uint8_t)sig, -1, (uint8_t)count}; r->fn = fn;
+    for (unsigned i = 0; i < count; ++i) r->args[i] = args[i];
+    commit(&r->h);
+#if defined(GLQ_PARTS) && defined(GLQ_STATS)
+    if (sampled) part_us[PART_CALLS] += CLOCK() - began;
+#endif
 }
 static void record_call(uintptr_t fn, const Word *args, unsigned count) { record_call_sig(fn, args, count, SIG_WORDS); }
 // Records a call with one pointer argument whose `bytes` are copied now.
 static void record_data_call(uintptr_t fn, const Word *args, unsigned count, int data_arg, const void *data, uint32_t bytes) {
     if (!data) { record_call(fn, args, count); return; }
-    Record *r = reserve(sizeof(Record) + align8(bytes));
-    r->fn = fn; memcpy(r->args, args, count * sizeof(Word));
-    r->data_arg = (int16_t)data_arg; r->data_offset = sizeof(Record);
-    memcpy((uint8_t *)r + sizeof(Record), data, bytes);
+    const uint32_t head = CALL_BYTES(count);
+    Call *r = reserve(head + align8(bytes));
+    r->h = (Head){head + align8(bytes), KIND_CALL, SIG_WORDS, (int8_t)data_arg, (uint8_t)count}; r->fn = fn;
+    for (unsigned i = 0; i < count; ++i) r->args[i] = args[i];
+    memcpy((uint8_t *)r + head, data, bytes);
     stats.copied_bytes += bytes;
-    commit(r);
+    commit(&r->h);
 }
 
 static unsigned type_bytes(GLenum type) {
@@ -395,6 +506,15 @@ static uint32_t max_index(const void *indices, GLenum type, GLsizei count) {
  * a temporary-heap allocation from the first such pointer to its end, a stack
  * stream over the vertices the draw can reach. Returns 0 when the draw cannot
  * be captured safely (the caller then drains and draws directly). */
+static int find_list(const void *indices, unsigned count, uint32_t *highest, const uint16_t **list) {
+    PART(LIST, *list = kept_list(indices, count, highest));
+    return *list != NULL;
+}
+static int find_settled(unsigned i, uintptr_t begin, uintptr_t end) {
+    int r; (void)i; (void)begin; (void)end;
+    PART(SETTLED, r = settled_stream(i, begin, end));
+    return r;
+}
 static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index_arg,
     const void *indices, GLenum index_type, GLsizei count, int32_t first, uint32_t vertices) {
     struct { unsigned attrib; uintptr_t begin, end; } spans[GLQ_MAX_ATTRIBS], reused[GLQ_MAX_ATTRIBS];
@@ -406,29 +526,45 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
         if (!size || count < 0) return 0;
         index_bytes = (uint32_t)count * size;
     }
-    scratch_release_late();
+    const uint16_t *list = NULL; uint32_t highest = 0, settled = 0; const int client_indices = index_bytes != 0;
+    if (index_bytes && index_type == GL_UNSIGNED_SHORT && find_list(indices, (unsigned)count, &highest, &list)) {
+        vertices = highest + 1; index_bytes = 0; ++stats.lists;   // the engine's own list is not read again
+    }
+    uintptr_t still[GLQ_MAX_ATTRIBS][2], block = 0, block_end = 0, pinned = 0; unsigned nstill = 0; int block_live = 0;
+    PART(LATE, scratch_release_late());
     // Draws indexed through a buffer object cannot be range-scanned here (the
     // indices live in GPU memory): temporary-heap streams are copied to the end
     // of their allocation, as vitaGL also snapshots them.
     for (unsigned i = 0; i < GLQ_MAX_ATTRIBS; ++i) {
         if (!shadow.attrib[i].enabled || shadow.attrib[i].buffer || !shadow.attrib[i].pointer) continue;
         uintptr_t end = 0, p = shadow.attrib[i].pointer;
-        int kind = classify(p, &end);
+        int kind, live = 0;
+        // The fields of a vertex sit together: the block just looked up is usually this one too.
+        if (settled_memory(p)) kind = MEM_STABLE;
+        else if (block_end && p >= block && p < block_end) { kind = MEM_BLOCK; end = block_end; live = block_live; }
+        else {
+            PART(CLASSIFY, kind = classify(p, &end); live = kind == MEM_BLOCK && scratch_live(p));
+            if (kind == MEM_BLOCK) { block = p; block_end = end; block_live = live; }
+        }
         if (kind == MEM_UNKNOWN) return 0;
         unsigned element = shadow.attrib[i].size * type_bytes(shadow.attrib[i].type);
         if (!element) return 0;
         // A live temporary block stays put until the worker has drawn it: its
         // release waits (gangstar_vertex_scratch.c), so nothing is copied.
-        if (kind == MEM_BLOCK && scratch_live(p)) { inplace[ninplace++] = i; continue; }
+        if (live) { inplace[ninplace++] = i; continue; }
         // Only copies need the range of vertices the indices reach.
-        if (index_bytes && !vertices && count) vertices = max_index(indices, index_type, count) + 1;
+        if (index_bytes && !vertices && count) PART(HIGHEST, vertices = max_index(indices, index_type, count) + 1);
         uint32_t stride = shadow.attrib[i].stride ? (uint32_t)shadow.attrib[i].stride : element;
         if (kind == MEM_STABLE) {
             // vitaGL copies every client stream of a small draw (the engine reuses
             // its UI, cloud and water arrays), and none when an index buffer is
             // bound. Keep those streams as candidates; decided below.
             if (!vertices) ++stats.stable_in_place;
-            if (vertices) {
+            if (vertices && !first && (client_indices || index_arg < 0) &&
+                find_settled(i, p, p + (uintptr_t)(vertices - 1) * stride + element)) {
+                settled |= 1u << i; ++stats.settled;
+                still[nstill][0] = p; still[nstill++][1] = p + (uintptr_t)(vertices - 1) * stride + element;
+            } else if (vertices) {
                 reused[nreused].attrib = i; reused[nreused].begin = p;
                 reused[nreused].end = p + (uintptr_t)(first + vertices - 1) * stride + element;
                 total += (uint32_t)(reused[nreused].end - p); ++nreused;
@@ -452,9 +588,10 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
     // streams counted once), at most 64 KiB.
     (void)total;
     if (nreused) {
-        uintptr_t lo[2 * GLQ_MAX_ATTRIBS], hi[2 * GLQ_MAX_ATTRIBS]; unsigned n = 0;
+        uintptr_t lo[3 * GLQ_MAX_ATTRIBS], hi[3 * GLQ_MAX_ATTRIBS]; unsigned n = 0;
         for (unsigned k = 0; k < nspans; ++k) { lo[n] = spans[k].begin; hi[n++] = spans[k].end; }
         for (unsigned k = 0; k < nreused; ++k) { lo[n] = reused[k].begin; hi[n++] = reused[k].end; }
+        for (unsigned k = 0; k < nstill; ++k) { lo[n] = still[k][0]; hi[n++] = still[k][1]; }   // vitaGL measures these too
         for (unsigned a = 0; a < n; ++a)       // merge overlapping ranges
             for (unsigned b = a + 1; b < n;)
                 if (lo[b] <= hi[a] && lo[a] <= hi[b]) {
@@ -486,14 +623,17 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
     uint32_t remap_bytes = align8(nspans * sizeof(Remap));
     uint32_t record_bytes = sizeof(Record) + remap_bytes + align8(index_bytes) + copy_bytes;
     if (record_bytes > ring_bytes / 2) return 0;   // could never fit: drawn directly
-    Record *r = reserve(record_bytes);
-    r->kind = KIND_DRAW; r->fn = fn; memcpy(r->args, args, nargs * sizeof(Word));
-    r->nremap = (uint16_t)nspans; r->array_binding = shadow.array_buffer;
+    Record *r;
+    PART(RESERVE, r = reserve(record_bytes));
+    memset(r, 0, sizeof(*r));
+    r->h = (Head){record_bytes, KIND_DRAW, SIG_WORDS, -1, (uint8_t)nargs}; r->fn = fn; memcpy(r->args, args, nargs * sizeof(Word));
+    r->nremap = nspans; r->array_binding = shadow.array_buffer;
+    r->settled = settled; r->list = list; r->highest = highest;
     uint8_t *base = (uint8_t *)r;
     uint32_t cursor = sizeof(Record) + remap_bytes;
     if (index_bytes) {
-        memcpy(base + cursor, indices, index_bytes);
-        r->data_arg = (int16_t)index_arg; r->data_offset = cursor;
+        PART(COPY, memcpy(base + cursor, indices, index_bytes));
+        r->h.data_arg = (int8_t)index_arg; r->data_offset = cursor;
         cursor += align8(index_bytes);
     }
     uint32_t group_at[GLQ_MAX_ATTRIBS];
@@ -501,7 +641,7 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
         uintptr_t at = (uintptr_t)(base + cursor);
         at += (glo[g] - at) & 15u;                 // same address modulo 16 as the source
         uint32_t bytes = (uint32_t)(ghi[g] - glo[g]);
-        memcpy((void *)at, (const void *)glo[g], bytes);
+        PART(COPY, memcpy((void *)at, (const void *)glo[g], bytes));
         group_at[g] = (uint32_t)(at - (uintptr_t)base);
         cursor = group_at[g] + align8(bytes);
         stats.copied_bytes += bytes;
@@ -528,9 +668,14 @@ static int record_draw(uintptr_t fn, const Word *args, unsigned nargs, int index
         r->nchecks = k + 1;
     }
 #endif
-    commit(r);
-    uint32_t position = atomic_load_explicit(&written, memory_order_relaxed);
-    for (unsigned k = 0; k < ninplace; ++k) scratch_pin(shadow.attrib[inplace[k]].pointer, position);
+    PART(COMMIT, commit(&r->h));
+    uint32_t position = recorded;
+    for (unsigned k = 0; k < ninplace; ++k) {
+        const uintptr_t p = shadow.attrib[inplace[k]].pointer;
+        if (pinned && p >= pinned && p < block_end && pinned == block) continue;   // same block
+        PART(PIN, scratch_pin(p, position));
+        pinned = p;
+    }
     return 1;
 }
 
@@ -543,7 +688,9 @@ enum {
     T_glDrawElements, T_glBindBuffer, T_glUseProgram, T_glUniform1fv, T_glBlendColor, T_glDepthMask,
     T_glColorMask, T_glBlendFunc, T_glDisable, T_glEnable, T_glDepthRangef, T_glDepthFunc,
     T_glUniform2fv, T_glClear, T_glClearColor, T_glScissor, T_glBufferSubData, T_glDrawArrays,
-    T_glFlush, T_glVertexAttrib4f, T_glGetError, T_glDeleteBuffers, T_glTexParameteri, T_COUNT
+    T_glFlush, T_glVertexAttrib4f, T_glGetError, T_glDeleteBuffers, T_glTexParameteri,
+    T_glGenTextures, T_glDeleteTextures, T_glCompressedTexImage2D, T_glTexImage2D, T_glTexSubImage2D,
+    T_glPixelStorei, T_glTexParameterf, T_glGenBuffers, T_glBufferData, T_COUNT
 };
 static const char *const target_names[T_COUNT] = {
     "glDisableVertexAttribArray", "glEnableVertexAttribArray", "glUniform1i", "glVertexAttribPointer",
@@ -551,7 +698,9 @@ static const char *const target_names[T_COUNT] = {
     "glDrawElements", "glBindBuffer", "glUseProgram", "glUniform1fv", "glBlendColor", "glDepthMask",
     "glColorMask", "glBlendFunc", "glDisable", "glEnable", "glDepthRangef", "glDepthFunc",
     "glUniform2fv", "glClear", "glClearColor", "glScissor", "glBufferSubData", "glDrawArrays",
-    "glFlush", "glVertexAttrib4f", "glGetError", "glDeleteBuffers", "glTexParameteri"};
+    "glFlush", "glVertexAttrib4f", "glGetError", "glDeleteBuffers", "glTexParameteri",
+    "glGenTextures", "glDeleteTextures", "glCompressedTexImage2D", "glTexImage2D", "glTexSubImage2D",
+    "glPixelStorei", "glTexParameterf", "glGenBuffers", "glBufferData"};
 uintptr_t gangstar_glq_targets[T_COUNT];
 #define TARGET(name) gangstar_glq_targets[T_##name]
 static inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -577,11 +726,181 @@ static void q_glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboo
     if (!LIVE()) { ((void (*)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *))TARGET(glVertexAttribPointer))(index, size, type, normalized, stride, pointer); return; }
     record_call(TARGET(glVertexAttribPointer), WORDS(index, (uint32_t)size, type, normalized, (uint32_t)stride, (Word)pointer));
 }
+void gangstar_glq_attrib_pointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
+    q_glVertexAttribPointer(index, size, type, normalized, stride, pointer);
+}
 static void q_glBindBuffer(GLenum target, GLuint buffer) {
     if (target == GL_ARRAY_BUFFER) shadow.array_buffer = buffer;
     else if (target == GL_ELEMENT_ARRAY_BUFFER) shadow.element_buffer = buffer;
     if (!LIVE()) { ((void (*)(GLenum, GLuint))TARGET(glBindBuffer))(target, buffer); return; }
     record_call(TARGET(glBindBuffer), WORDS(target, buffer));
+}
+/* ------------------------------------------- textures and buffer objects
+ * Streaming in new streets creates and fills these. Waiting for the queue to
+ * empty first cost the frame thread up to 17 ms at once: it had to see the
+ * previous frame drawn. Names come from a small stock the worker keeps filled,
+ * contents are copied, and all of it runs in order with the draws. */
+#ifdef GANGSTAR_TEST_SPOT
+int gangstar_glq_objects_off;
+#define OBJECTS_OFF gangstar_glq_objects_off
+#else
+#define OBJECTS_OFF 0
+#endif
+#ifndef GLQ_UPLOADS_MAX
+#define GLQ_UPLOADS_MAX (6u << 20)     // copies waiting at once
+#endif
+static _Atomic uint32_t uploads_waiting, upload_errors, upload_trouble;
+#ifdef GLQ_STATS
+static _Atomic uint32_t upload_us;
+#endif
+static struct { uint32_t uploads, kb, direct, names, names_waited; } objects;
+static int queue_objects(void) { return LIVE() && !OBJECTS_OFF && gangstar_glq_is_frame_thread(); }
+
+#define NAMES 128u
+typedef struct { GLuint name[NAMES]; uint32_t taken, asked; _Atomic uint32_t made; } Names;
+static Names texture_names, buffer_names;
+static void make_names(Names *s, Word count, Word generate) {   // worker
+    uint32_t made = atomic_load_explicit(&s->made, memory_order_relaxed);
+    for (Word i = 0; i < count; ++i) { GLuint name = 0; ((void (*)(GLsizei, GLuint *))generate)(1, &name); s->name[(made + i) % NAMES] = name; }
+    atomic_store_explicit(&s->made, made + (uint32_t)count, memory_order_release);
+}
+static void take_names(Names *s, uintptr_t generate, GLsizei n, GLuint *out) {
+    for (GLsizei i = 0; i < n; ++i) {
+        if (s->asked - s->taken <= NAMES / 2) {
+            record_call((uintptr_t)make_names, WORDS((Word)s, NAMES / 2, generate)); s->asked += NAMES / 2;
+            wake_worker();
+        }
+        if (s->taken == atomic_load_explicit(&s->made, memory_order_acquire)) { ++objects.names_waited; gangstar_glq_drain(); }
+        out[i] = s->name[s->taken++ % NAMES]; ++objects.names;
+    }
+}
+static void q_glGenTextures(GLsizei n, GLuint *out) {
+    if (queue_objects() && n > 0) { take_names(&texture_names, TARGET(glGenTextures), n, out); return; }
+    gangstar_glq_drain(); ((void (*)(GLsizei, GLuint *))TARGET(glGenTextures))(n, out);
+}
+static void q_glGenBuffers(GLsizei n, GLuint *out) {
+    if (queue_objects() && n > 0) { take_names(&buffer_names, TARGET(glGenBuffers), n, out); return; }
+    gangstar_glq_drain(); ((void (*)(GLsizei, GLuint *))TARGET(glGenBuffers))(n, out);
+}
+static void q_glDeleteTextures(GLsizei n, const GLuint *names) {
+    for (GLsizei i = 0; names && i < n; ++i) for (unsigned u = 0; u < 16; ++u) if (shadow.texture[u] == names[i]) shadow.texture[u] = 0;
+    if (queue_objects() && names && n > 0 && n <= 64) {
+        texture_deleted(n, names);   // now: no swap for it may be queued after this
+        record_data_call(TARGET(glDeleteTextures), WORDS((uint32_t)n, 0), 1, names, (uint32_t)n * 4); return;
+    }
+    gangstar_glq_drain(); ((void (*)(GLsizei, const GLuint *))TARGET(glDeleteTextures))(n, names);
+}
+enum { UPLOAD_COMPRESSED, UPLOAD_IMAGE, UPLOAD_PART, UPLOAD_BUFFER };
+typedef struct { unsigned kind; GLenum target, format, type; GLint level, internal, x, y; GLsizei w, h, border; uint32_t bytes; const void *data; uint64_t copy[]; } Upload;
+static void call_upload(const Upload *u, const void *data) {
+    switch (u->kind) {
+    case UPLOAD_COMPRESSED: ((void (*)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *))TARGET(glCompressedTexImage2D))(u->target, u->level, u->format, u->w, u->h, u->border, (GLsizei)u->bytes, data); return;
+    case UPLOAD_IMAGE: ((void (*)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *))TARGET(glTexImage2D))(u->target, u->level, u->internal, u->w, u->h, u->border, u->format, u->type, data); return;
+    case UPLOAD_PART: ((void (*)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *))TARGET(glTexSubImage2D))(u->target, u->level, u->x, u->y, u->w, u->h, u->format, u->type, data); return;
+    default: ((void (*)(GLenum, GLsizeiptr, const void *, GLenum))TARGET(glBufferData))(u->target, (GLsizeiptr)u->bytes, data, u->type); return;
+    }
+}
+static void run_upload(Upload *u) {   // worker
+#ifdef GLQ_STATS
+    const uint64_t began = CLOCK();
+#endif
+    call_upload(u, u->data);
+    /* The engine asked for errors when it recorded this and was told there are
+     * none. The next uploads run at once, so it hears of their errors itself. */
+    if (((GLenum (*)(void))TARGET(glGetError))()) { atomic_fetch_add(&upload_errors, 1); atomic_store(&upload_trouble, 256); }
+    atomic_fetch_sub(&uploads_waiting, u->bytes);
+    free(u);
+#ifdef GLQ_STATS
+    atomic_fetch_add(&upload_us, (uint32_t)(CLOCK() - began));
+#endif
+}
+/* The engine deletes a texture's memory as soon as it is uploaded. The queue
+ * then reads that memory itself, and the delete follows in the queue. */
+static struct { uintptr_t begin, end; int used; } leaving;
+static struct { uint32_t borrowed_kb, handed, unexpected; } lent;
+#include "../lib/vitagl/source/utils/copy_ahead.h"
+static void upload(const Upload *u, uint32_t bytes, const void *data) {   // bytes: UINT32_MAX when unknown
+    if (queue_objects() && bytes != UINT32_MAX && !atomic_load_explicit(&upload_trouble, memory_order_relaxed)) {
+        const uint32_t copied = data ? bytes : 0;
+        if (atomic_load(&uploads_waiting) + copied > GLQ_UPLOADS_MAX) gangstar_glq_drain();
+        const uintptr_t from = (uintptr_t)data;
+        const int borrow = data && from >= leaving.begin && from < leaving.end && bytes <= leaving.end - from;
+        Upload *q = malloc(sizeof(*q) + (borrow ? 0 : copied + 16));
+        if (q) {
+#ifdef GLQ_STATS
+            const uint64_t began = CLOCK();
+#endif
+            *q = *u; q->data = data;
+            if (borrow) { leaving.used = 1; lent.borrowed_kb += copied >> 10; }
+            else if (copied) {
+                uint8_t *to = (uint8_t *)q->copy + ((from - (uintptr_t)q->copy) & 15u);   // the copy wants both alike modulo 16
+                rio_copy_ahead(to, data, copied); q->data = to;
+            }
+#ifdef GLQ_STATS
+            gangstar_glq_waited.copy_us += (unsigned)(CLOCK() - began); if (!borrow) gangstar_glq_waited.copy_kb += copied >> 10;
+#endif
+            atomic_fetch_add(&uploads_waiting, u->bytes);
+            record_call((uintptr_t)run_upload, WORDS((Word)q));
+            wake_worker();
+            ++objects.uploads; objects.kb += copied >> 10;
+            return;
+        }
+    }
+    if (LIVE()) { ++objects.direct; if (atomic_load(&upload_trouble)) atomic_fetch_sub(&upload_trouble, 1); }
+    gangstar_glq_drain();
+    call_upload(u, data);
+}
+void gangstar_glq_texture_leaving(uintptr_t memory, uint32_t bytes) { if (queue_objects()) { leaving.begin = memory; leaving.end = memory + bytes; leaving.used = 0; } }
+// The engine deletes a texture's memory. 1: the queue does it, after the uploads that read it.
+int gangstar_glq_texture_delete(uintptr_t memory, void (*engine_delete)(void *)) {
+    if (!leaving.used || memory != leaving.begin) return 0;
+    record_call((uintptr_t)engine_delete, WORDS((Word)memory)); ++lent.handed;
+    leaving.used = 0;
+    return 1;
+}
+void gangstar_glq_texture_left(void) {
+    if (leaving.used) { ++lent.unexpected; gangstar_glq_drain(); }   // it kept the memory after all
+    leaving.begin = leaving.end = 0; leaving.used = 0;
+}
+static uint32_t image_bytes(GLsizei w, GLsizei h, GLenum format, GLenum type) {
+    unsigned pixel;
+    if (w < 0 || h < 0 || shadow.row_length) return UINT32_MAX;
+    if (type == 0x8363 || type == 0x8033 || type == 0x8034) pixel = 2;   // 565, 4444, 5551
+    else if (type != GL_UNSIGNED_BYTE) return UINT32_MAX;
+    else switch (format) {
+    case 0x1908: pixel = 4; break;                  // RGBA
+    case 0x1907: pixel = 3; break;                  // RGB
+    case 0x190A: pixel = 2; break;                  // LUMINANCE_ALPHA
+    case 0x1906: case 0x1909: pixel = 1; break;     // ALPHA, LUMINANCE
+    default: return UINT32_MAX;
+    }
+    return (uint32_t)w * (uint32_t)h * pixel;
+}
+static void q_glCompressedTexImage2D(GLenum target, GLint level, GLenum format, GLsizei w, GLsizei h, GLint border, GLsizei size, const void *data) {
+    const int queued = queue_objects();
+    upload(&(Upload){.kind = UPLOAD_COMPRESSED, .target = target, .level = level, .format = format, .w = w, .h = h, .border = border, .bytes = (uint32_t)size}, size < 0 ? UINT32_MAX : (uint32_t)size, data);
+    // The wrapper does this itself, but not on the worker: only here is the engine's own copy known.
+    if (queued && !level && target == 0x0DE1 && size > 0 && data) texture_uploaded(format, (uint32_t)size, data, shadow.texture[shadow.unit]);
+}
+static void q_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *data) {
+    const uint32_t bytes = image_bytes(w, h, format, type);
+    upload(&(Upload){.kind = UPLOAD_IMAGE, .target = target, .level = level, .internal = internal, .w = w, .h = h, .border = border, .format = format, .type = type, .bytes = bytes}, bytes, data);
+}
+static void q_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *data) {
+    const uint32_t bytes = image_bytes(w, h, format, type);
+    upload(&(Upload){.kind = UPLOAD_PART, .target = target, .level = level, .x = x, .y = y, .w = w, .h = h, .format = format, .type = type, .bytes = bytes}, bytes, data);
+}
+static void q_glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
+    upload(&(Upload){.kind = UPLOAD_BUFFER, .target = target, .type = usage, .bytes = (uint32_t)size}, size < 0 ? UINT32_MAX : (uint32_t)size, data);
+}
+static void q_glPixelStorei(GLenum name, GLint value) {
+    if (name == 0x0CF2) shadow.row_length = value;
+    if (!LIVE()) { ((void (*)(GLenum, GLint))TARGET(glPixelStorei))(name, value); return; }
+    record_call(TARGET(glPixelStorei), WORDS(name, (uint32_t)value));
+}
+static void q_glTexParameterf(GLenum target, GLenum name, GLfloat value) {
+    if (!LIVE()) { ((void (*)(GLenum, GLenum, GLfloat))TARGET(glTexParameterf))(target, name, value); return; }
+    record_call_sig(TARGET(glTexParameterf), WORDS(target, name, fbits(value)), SIG_U2_F);
 }
 static void q_glDeleteBuffers(GLsizei n, const GLuint *buffers) {
     // GL unbinds a deleted buffer; keep the shadow in step. Runs after a drain.
@@ -589,6 +908,7 @@ static void q_glDeleteBuffers(GLsizei n, const GLuint *buffers) {
         if (buffers[i] && buffers[i] == shadow.array_buffer) shadow.array_buffer = 0;
         if (buffers[i] && buffers[i] == shadow.element_buffer) shadow.element_buffer = 0;
     }
+    if (queue_objects() && buffers && n > 0 && n <= 64) { record_data_call(TARGET(glDeleteBuffers), WORDS((uint32_t)n, 0), 1, buffers, (uint32_t)n * 4); return; }
     gangstar_glq_drain();
     ((void (*)(GLsizei, const GLuint *))TARGET(glDeleteBuffers))(n, buffers);
 }
@@ -614,8 +934,16 @@ static void q_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, c
 #define SIMPLE2(name, T0, T1) static void q_##name(T0 a, T1 b) { \
     if (!LIVE()) { ((void (*)(T0, T1))TARGET(name))(a, b); return; } record_call(TARGET(name), WORDS((uint32_t)a, (uint32_t)b)); }
 SIMPLE2(glUniform1i, GLint, GLint)
-SIMPLE2(glBindTexture, GLenum, GLuint)
-SIMPLE1(glActiveTexture, GLenum)
+static void q_glBindTexture(GLenum target, GLuint name) {
+    if (target == 0x0DE1) shadow.texture[shadow.unit] = name;
+    if (!LIVE()) { ((void (*)(GLenum, GLuint))TARGET(glBindTexture))(target, name); return; }
+    record_call(TARGET(glBindTexture), WORDS(target, name));
+}
+static void q_glActiveTexture(GLenum unit) {
+    shadow.unit = (unit - 0x84C0u) & 15u;
+    if (!LIVE()) { ((void (*)(GLenum))TARGET(glActiveTexture))(unit); return; }
+    record_call(TARGET(glActiveTexture), WORDS(unit));
+}
 SIMPLE1(glUseProgram, GLuint)
 SIMPLE1(glDepthMask, GLboolean)
 SIMPLE2(glBlendFunc, GLenum, GLenum)
@@ -688,7 +1016,9 @@ static void *const recorders[T_COUNT] = {
     q_glDrawElements, q_glBindBuffer, q_glUseProgram, q_glUniform1fv, q_glBlendColor, q_glDepthMask,
     q_glColorMask, q_glBlendFunc, q_glDisable, q_glEnable, q_glDepthRangef, q_glDepthFunc,
     q_glUniform2fv, q_glClear, q_glClearColor, q_glScissor, q_glBufferSubData, q_glDrawArrays,
-    q_glFlush, q_glVertexAttrib4f, q_glGetError, q_glDeleteBuffers, q_glTexParameteri};
+    q_glFlush, q_glVertexAttrib4f, q_glGetError, q_glDeleteBuffers, q_glTexParameteri,
+    q_glGenTextures, q_glDeleteTextures, q_glCompressedTexImage2D, q_glTexImage2D, q_glTexSubImage2D,
+    q_glPixelStorei, q_glTexParameterf, q_glGenBuffers, q_glBufferData};
 
 void gangstar_glq_call(void (*fn)(void *), void *argument) {
     if (!LIVE()) { fn(argument); return; }
@@ -701,10 +1031,10 @@ void gangstar_glq_clear(float r, float g, float b, float a, unsigned mask) {
 
 void gangstar_glq_swap(void (*swap)(void)) {
     if (!gangstar_glq_running()) { swap(); return; }
-    Record *r = reserve(sizeof(Record));
-    r->kind = KIND_SWAP; r->fn = (uintptr_t)swap;
+    Call *r = reserve(CALL_BYTES(0));
+    r->h = (Head){CALL_BYTES(0), KIND_SWAP, SIG_WORDS, -1, 0}; r->fn = (uintptr_t)swap;
     uint32_t submitted = atomic_fetch_add_explicit(&frames_submitted, 1, memory_order_relaxed) + 1;
-    commit(r);
+    commit(&r->h);
     // Keep at most one earlier frame in flight, so input latency stays bounded.
     while (submitted - atomic_load_explicit(&frames_done, memory_order_acquire) > 1) {
         ++stats.waits_frame;
@@ -716,9 +1046,9 @@ static void start_common(void *storage) {
     ring = storage;
     glq_sem_init();
 #ifdef GLQ_HOST_TEST
-    atomic_store(&consumed, glq_test_origin); atomic_store(&written, glq_test_origin);
+    atomic_store(&consumed, glq_test_origin); atomic_store(&written, glq_test_origin); recorded = seen_consumed = glq_test_origin;
 #else
-    atomic_store(&consumed, 0); atomic_store(&written, 0);
+    atomic_store(&consumed, 0); atomic_store(&written, 0); recorded = seen_consumed = 0;
 #endif
 }
 
@@ -782,6 +1112,37 @@ static unsigned drained_index(uintptr_t return_address) {
 }
 #endif
 
+/* CTexture::bindImpl(flags, ..) uploads what changed; with flag 1 it then
+ * drops the texture's memory through ITexture::setData(NULL). */
+#include "gangstar_redirect.h"
+static uintptr_t (*engine_bind)(uintptr_t, uint32_t, uint32_t, uint32_t);
+static const uintptr_t *const *temporary_block;
+static uintptr_t bind_texture(uintptr_t texture, uint32_t flags, uint32_t c, uint32_t d) {
+    const uintptr_t memory = *(const uintptr_t *)(texture + 36);
+    if (!(flags & 1) || !memory || !(*(const uint8_t *)(texture + 56) & 1)) return engine_bind(texture, flags, c, d);
+    // CustomFree leaves the frame thread's temporary block alone, but only on this thread.
+    const uintptr_t *const block = *temporary_block;
+    if (block && memory >= block[1] && memory <= block[1] + block[2]) return engine_bind(texture, flags, c, d);
+    gangstar_glq_texture_leaving(memory, *(const uint32_t *)(texture + 92));
+    const uintptr_t r = engine_bind(texture, flags, c, d);
+    gangstar_glq_texture_left();
+    return r;
+}
+static void delete_texture_memory(void *memory) {
+    void (*const engine_delete)(void *) = (void (*)(void *))(so_mod.text_base + 0x38c604u);
+    if (!gangstar_glq_texture_delete((uintptr_t)memory, engine_delete)) engine_delete(memory);
+}
+void gangstar_glq_patch(void) {   // with the other engine patches
+    // CustomFree: ldr r5,[pc,#144]; ldr r7,[pc,#144]; add r5,pc,r5 (at +16); ldr r4,[r5,r7].
+    const uintptr_t custom_free = so_mod.text_base + 0x38c318u;
+    const uint32_t *const w = (const uint32_t *)custom_free;
+    if (w[1] != 0xe59f5090u || w[2] != 0xe59f7090u || w[4] != 0xe08f5005u || w[5] != 0xe7954007u) { l_warn("RIO_GLQ CustomFree not recognised: every upload is copied"); return; }
+    temporary_block = *(const uintptr_t *const *const *)(custom_free + 24 + w[39] + w[40]);
+    if (!gangstar_redirect(0x75dfb0u, 0xebf0b993u, delete_texture_memory, 1) ||
+        !(engine_bind = (void *)gangstar_wrap(0x887e48u, 0xe92d47f0u, bind_texture)))
+        l_warn("RIO_GLQ texture memory not recognised: every upload is copied");
+}
+
 static void patch(uintptr_t *slot, uintptr_t value) { kuKernelCpuUnrestrictedMemcpy(slot, &value, sizeof(value)); }
 
 void gangstar_glq_install(struct so_module *module) {
@@ -800,7 +1161,12 @@ void gangstar_glq_install(struct so_module *module) {
         for (t = 0; t < T_COUNT && strcmp(target_names[t], name); ++t) {}
         if (t < T_COUNT) {
             gangstar_glq_targets[t] = target;
-            patch(slot, (uintptr_t)recorders[t]);
+            uintptr_t entry = (uintptr_t)recorders[t];
+#ifdef GANGSTAR_STATIC_BUFFERS
+            // Notes which engine buffer the stream is in, then continues in q_glVertexAttribPointer.
+            if (t == T_glVertexAttribPointer) entry = (uintptr_t)gangstar_static_attrib_pointer;
+#endif
+            patch(slot, entry);
             ++queued; continue;
         }
         unsigned s;
@@ -832,7 +1198,8 @@ void gangstar_glq_start(void) {
     // The frame thread and the GL worker each get a core of their own; other
     // threads (audio, streaming, loaders) keep floating, mostly on core 0.
     int pinned = sceKernelChangeThreadCpuAffinityMask(main_thread, GLQ_FRAME_CORE);
-    SceUID thread = sceKernelCreateThread("gangstar_gl", worker_entry, 0x10000100, 256 * 1024, 0,
+    // Below the skinning helpers (160), which the frame thread waits for; the worker has time to spare.
+    SceUID thread = sceKernelCreateThread("gangstar_gl", worker_entry, 170, 256 * 1024, 0,
         GLQ_WORKER_CORE, NULL);
     if (thread < 0 || sceKernelStartThread(thread, 0, NULL) < 0) {
         l_warn("RIO_GLQ worker creation failed 0x%x; GL stays on the frame thread", thread);
@@ -845,6 +1212,9 @@ void gangstar_glq_start(void) {
 }
 
 void gangstar_glq_report(unsigned frames) {
+#ifdef GLQ_COMPARE
+    if (ring) return;   // gangstar_glq_compare_frame reports instead
+#endif
 #ifdef GLQ_STATS
     if (frames) {
         l_warn("RIO_GLQ_FRAME drain_us=%u full_us=%u frame_wait_us=%u record_draw_us=%u worker_draw_swap_us=%u records=%u draws=%u sync_draws_x10=%u drains_x10=%u copied=%u stable_unread_x10=%u",
@@ -868,6 +1238,9 @@ void gangstar_glq_report(unsigned frames) {
         memset(copy_source, 0, sizeof(copy_source));
         l_warn("RIO_GLQ_VERIFY checked=%u changed=%u kib=%u", atomic_load(&verify_checked), atomic_load(&verify_changed), atomic_load(&verify_bytes));
 #endif
+        l_warn("RIO_GLQ_OBJECTS uploads=%u kb=%u direct=%u names=%u names_waited=%u errors=%u borrowed_kb=%u deletes=%u unexpected=%u worker_us=%u", objects.uploads, objects.kb, objects.direct,
+            objects.names, objects.names_waited, atomic_load(&upload_errors), lent.borrowed_kb, lent.handed, lent.unexpected, atomic_exchange(&upload_us, 0));
+        memset(&objects, 0, sizeof(objects)); lent.borrowed_kb = lent.handed = 0;
         for (unsigned i = 0; i < 129; ++i) if (drained_by[i].calls)
             l_warn("RIO_GLQ_DRAIN by=%s us_per_frame=%u calls_per_frame_x10=%u", i < 128 ? drained_name[i] : "port", (unsigned)(drained_by[i].us / frames), drained_by[i].calls * 10 / frames);
         memset(&spent, 0, sizeof(spent)); memset(drained_by, 0, sizeof(drained_by));
@@ -881,48 +1254,65 @@ void gangstar_glq_report(unsigned frames) {
         (unsigned long long)stats.waits_frame, (unsigned long long)stats.wakes);
     memset(&stats, 0, sizeof(stats));
 }
+int gangstar_glq_thread(void) { return (int)worker_id; }
+void gangstar_glq_state(uint32_t *q) { q[0] = recorded; q[1] = written; q[2] = consumed; q[3] = (uint32_t)sleeping; q[4] = frames_submitted - frames_done; }
 int gangstar_glq_is_worker(void) { return ring && sceKernelGetThreadId() == worker_id; }
 #ifdef GLQ_COMPARE
-/* Fair comparison inside one drive: every setup gets two seconds in turn, so
- * scene and traffic are alike. Frames next to a switch are left out. */
+/* Fair comparison: every setup gets one second in turn, so scene and traffic
+ * are alike. Frames next to a switch are left out. With each frame time comes
+ * what the queue did in it, to show that it ran. */
 extern int gangstar_fork_paused;
-static const struct { const char *name; uint32_t ring; uint8_t on, pinned, helpers; } setups[] = {
-    {"off", 0, 0, 0, 1},
-    {"ring2M_pinned", 2u << 20, 1, 1, 1},
-    {"ring512K_pinned", 512u << 10, 1, 1, 1},
-    {"ring512K_free", 512u << 10, 1, 0, 1},
-    {"ring512K_pinned_nohelpers", 512u << 10, 1, 1, 0},
+#ifdef GANGSTAR_GPU_TIME
+#include "gangstar_gpu_time.h"
+#endif
+static const struct { const char *name; uint32_t ring; uint8_t on, pinned, helpers, priority, flush; } setups[] = {
+    {"off_flush", 0, 0, 0, 1, 160, 1},
+    {"off", 0, 0, 0, 1, 160, 0},
+    {"queue_flush", 512u << 10, 1, 1, 1, 170, 1},   // the helpers go first on the worker's core
+    {"queue", 512u << 10, 1, 1, 1, 170, 0},
 };
+#ifdef GANGSTAR_SKIP_FLUSH
+extern int gangstar_keep_flush;
+#else
+static int gangstar_keep_flush;
+#endif
 #define SETUPS (sizeof(setups) / sizeof(setups[0]))
 void gangstar_glq_compare_frame(void) {
-    static uint64_t last, phase_began; static unsigned settle, now_on = 1, rounds;
-    static struct { uint64_t us; unsigned frames; } total[SETUPS], window[SETUPS];
+    static uint64_t last, phase_began; static unsigned settle, now_on = 1, rounds, counted;
     if (!worker_id) return;
+    static struct { uint64_t us; unsigned frames; } window;
     uint64_t now = sceKernelGetProcessTimeWide(), us = now - last;
-    last = now;
+    last = now; ++counted;
     if (settle) --settle;
-    else if (us < 200000) { window[now_on].us += us; ++window[now_on].frames; }   // not loading screens
-    if (now - phase_began < 2000000) return;
+    else if (us < 200000) { window.us += us; ++window.frames; }   // not loading screens
+    if (now - phase_began < 1000000) return;
     phase_began = now; settle = 4;
     gangstar_glq_drain();
     gangstar_vertex_scratch_release_late();
+    if (window.frames)
+        l_warn("RIO_GLQ_SETUP round=%u %s us=%u frames=%u queued_draws=%u direct_draws=%u settled=%u lists=%u record_us=%u drain_us=%u full_us=%u wait_us=%u worker_draw_us=%u worker_all_us=%u copied=%u", rounds, setups[now_on].name,
+            (unsigned)(window.us / window.frames), window.frames, (unsigned)(stats.draws / counted), (unsigned)(stats.sync_draws / counted), (unsigned)(stats.settled / counted), (unsigned)(stats.lists / counted),
+            (unsigned)(spent.record / counted), (unsigned)(spent.drain / counted), (unsigned)(spent.full / counted), (unsigned)(spent.frame / counted),
+            atomic_exchange(&worker_busy, 0) / counted, atomic_exchange(&worker_awake, 0) / counted, (unsigned)(stats.copied_bytes / counted));
+#ifdef GLQ_PARTS
+    if (setups[now_on].on)
+        l_warn("RIO_GLQ_PARTS %s us_x10 late=%u list=%u classify=%u settled=%u highest=%u reserve=%u copy=%u commit=%u pin=%u calls_sampled=%u calls=%u", setups[now_on].name,
+            (unsigned)(part_us[0] * 10 / counted), (unsigned)(part_us[1] * 10 / counted), (unsigned)(part_us[2] * 10 / counted), (unsigned)(part_us[3] * 10 / counted), (unsigned)(part_us[4] * 10 / counted),
+            (unsigned)(part_us[5] * 10 / counted), (unsigned)(part_us[6] * 10 / counted), (unsigned)(part_us[7] * 10 / counted), (unsigned)(part_us[8] * 10 / counted), (unsigned)(part_us[9] * 160 / counted), call_count / counted);
+    memset(part_us, 0, sizeof(part_us)); call_count = 0;
+#endif
+#ifdef GANGSTAR_GPU_TIME
+    gangstar_gpu_time_report(setups[now_on].name, counted);
+#endif
+    memset(&stats, 0, sizeof(stats)); memset(&spent, 0, sizeof(spent)); memset(&window, 0, sizeof(window)); counted = 0;
     now_on = (now_on + 1) % SETUPS;
+    if (!now_on) ++rounds;
     if (setups[now_on].on) ring_bytes = setups[now_on].ring;
     gangstar_fork_paused = !setups[now_on].helpers;
+    gangstar_keep_flush = setups[now_on].flush;
+    sceKernelChangeThreadPriority(worker_id, setups[now_on].priority);
     sceKernelChangeThreadCpuAffinityMask(main_thread, setups[now_on].pinned ? GLQ_FRAME_CORE : SCE_KERNEL_CPU_MASK_USER_ALL);
     atomic_store_explicit(&running_flag, setups[now_on].on, memory_order_release);
-    if (now_on) return;
-    ++rounds;
-    unsigned complete = 1;
-    for (unsigned i = 0; i < SETUPS; ++i) complete &= window[i].frames > 0;
-    if (complete) {
-        for (unsigned i = 0; i < SETUPS; ++i) {
-            total[i].us += window[i].us; total[i].frames += window[i].frames;
-            l_warn("RIO_GLQ_COMPARE round=%u setup=%s us=%u frames=%u total_us=%u total_frames=%u", rounds, setups[i].name,
-                (unsigned)(window[i].us / window[i].frames), window[i].frames, (unsigned)(total[i].us / total[i].frames), total[i].frames);
-        }
-    }
-    memset(window, 0, sizeof(window));
 }
 #endif
 int gangstar_glq_is_frame_thread(void) { return sceKernelGetThreadId() == main_thread; }

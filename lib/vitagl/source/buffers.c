@@ -76,9 +76,104 @@ void reset_vao(vao *v) {
 	cur_vao = vao_bkp;
 }
 
+/* Rectangle tests (Rio): how many pixels of a rectangle at one depth would pass
+ * the depth test now. Draws nothing. Results use the indices after the queries. */
+extern float rio_near_range;
+static int rio_vis_direct = -1; // Where the two uniforms are, if they are plain floats
+static unsigned rio_vis_rect_at, rio_vis_depth_at;
+void vglRioVisBegin(void) {
+	if (rio_vis_direct < 0) {
+		rio_vis_rect_at = sceGxmProgramParameterGetResourceIndex(clear_position);
+		rio_vis_depth_at = sceGxmProgramParameterGetResourceIndex(clear_depth);
+		rio_vis_direct = sceGxmProgramParameterGetType(clear_position) == SCE_GXM_PARAMETER_TYPE_F32 && sceGxmProgramParameterGetType(clear_depth) == SCE_GXM_PARAMETER_TYPE_F32;
+	}
+	scene_reset();
+	vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, rio_near_range * 0.5f, rio_near_range * 0.5f);
+	sceGxmSetCullMode(gxm_context, SCE_GXM_CULL_NONE);
+	sceGxmSetFrontDepthFunc(gxm_context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+	sceGxmSetBackDepthFunc(gxm_context, SCE_GXM_DEPTH_FUNC_LESS_EQUAL);
+	change_depth_write(SCE_GXM_DEPTH_WRITE_DISABLED);
+	sceGxmSetFrontDepthBias(gxm_context, 0, 0);
+	sceGxmSetBackDepthBias(gxm_context, 0, 0);
+	sceGxmSetFrontPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+	sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
+	// Pixels are only counted with the fragment stage on; this one leaves the colours as they are.
+	sceGxmSetFragmentProgram(gxm_context, rio_vis_fragment_program);
+	void *fbuffer;
+	const float nothing[4] = {0, 0, 0, 0};
+	sceGxmReserveFragmentDefaultUniformBuffer(gxm_context, &fbuffer);
+	sceGxmSetUniformDataF(fbuffer, clear_color, 0, 4, nothing);
+	sceGxmSetFrontVisibilityTestOp(gxm_context, SCE_GXM_VISIBILITY_TEST_OP_INCREMENT);
+	sceGxmSetBackVisibilityTestOp(gxm_context, SCE_GXM_VISIBILITY_TEST_OP_INCREMENT);
+	sceGxmSetFrontVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_ENABLED);
+	sceGxmSetBackVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_ENABLED);
+}
+void vglRioVisTest(unsigned slot, float x0, float x1, float y0, float y1, float depth) {
+	const unsigned at = MAX_QUERIES_NUM + slot;
+	if (at >= RIO_VIS_NUM) return;
+	for (int core = 0; core < 4; core++) queries_buffer[at + RIO_VIS_NUM * core] = 0;
+	sceGxmSetFrontVisibilityTestIndex(gxm_context, at);
+	sceGxmSetBackVisibilityTestIndex(gxm_context, at);
+	float *vbuffer;
+	sceGxmReserveVertexDefaultUniformBuffer(gxm_context, (void **)&vbuffer);
+	if (rio_vis_direct) {
+		float *rect = vbuffer + rio_vis_rect_at;
+		rect[0] = x0; rect[1] = x1; rect[2] = y0; rect[3] = y1;
+		vbuffer[rio_vis_depth_at] = depth;
+	} else {
+		const float rect[4] = {x0, x1, y0, y1};
+		sceGxmSetUniformDataF(vbuffer, clear_position, 0, 4, rect);
+		sceGxmSetUniformDataF(vbuffer, clear_depth, 0, 1, &depth);
+	}
+	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLE_FAN, SCE_GXM_INDEX_FORMAT_U16, depth_clear_indices, 4);
+}
+void vglRioVisEnd(void) {
+	sceGxmSetFrontVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_DISABLED);
+	sceGxmSetBackVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_DISABLED);
+	vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, z_port, z_scale);
+	sceGxmSetFrontPolygonMode(gxm_context, polygon_mode_front);
+	sceGxmSetBackPolygonMode(gxm_context, polygon_mode_back);
+	change_depth_func();
+	update_polygon_offset();
+	change_cull_mode();
+}
+// For checks: counts the pixels of ordinary draws until the end.
+void vglRioVisWatch(unsigned slot) {
+	const unsigned at = MAX_QUERIES_NUM + slot;
+	for (int core = 0; core < 4; core++) queries_buffer[at + RIO_VIS_NUM * core] = 0;
+	sceGxmSetFrontVisibilityTestOp(gxm_context, SCE_GXM_VISIBILITY_TEST_OP_INCREMENT);
+	sceGxmSetBackVisibilityTestOp(gxm_context, SCE_GXM_VISIBILITY_TEST_OP_INCREMENT);
+	sceGxmSetFrontVisibilityTestIndex(gxm_context, at);
+	sceGxmSetBackVisibilityTestIndex(gxm_context, at);
+	sceGxmSetFrontVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_ENABLED);
+	sceGxmSetBackVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_ENABLED);
+}
+// Only inside these pixels, by whole tiles of 32; an empty rectangle ends it.
+void vglRioClip(int x0, int y0, int x1, int y1) {
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > 960) x1 = 960;
+	if (y1 > 544) y1 = 544;
+	if (x1 <= x0 || y1 <= y0) sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_NONE, 0, 0, 0, 0);
+	else sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, x0, y0, x1 - 1, y1 - 1);
+}
+void vglRioVisWatchEnd(void) {
+	sceGxmSetFrontVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_DISABLED);
+	sceGxmSetBackVisibilityTestEnable(gxm_context, SCE_GXM_VISIBILITY_TEST_DISABLED);
+}
+unsigned vglRioVisFence(void) { return query_fence.value + 1; }
+int vglRioVisReady(unsigned fence) { return fence <= *query_fence.address; }
+unsigned vglRioVisPixels(unsigned slot) {
+	const unsigned at = MAX_QUERIES_NUM + slot; unsigned pixels = 0;
+	if (at >= RIO_VIS_NUM) return 1;
+	for (int core = 0; core < 4; core++) pixels += queries_buffer[at + RIO_VIS_NUM * core];
+	return pixels;
+}
+
 void reset_queries() {
-	queries_buffer = gpu_alloc_mapped_for_cpu(MAX_QUERIES_NUM * 4 * sizeof(uint32_t));
-	sceGxmSetVisibilityBuffer(gxm_context, queries_buffer, MAX_QUERIES_NUM * sizeof(uint32_t));
+	queries_buffer = gpu_alloc_mapped_for_cpu(RIO_VIS_NUM * 4 * sizeof(uint32_t));
+	sceGxmSetVisibilityBuffer(gxm_context, queries_buffer, RIO_VIS_NUM * sizeof(uint32_t));
 	query_fence.value = 0;
 	query_fence.address = sceGxmGetNotificationRegion();
 	*query_fence.address = 0;
@@ -146,9 +241,9 @@ void glBeginQuery(GLenum target, GLuint id) {
 	}
 	active_query = (query *)id;
 	queries_buffer[active_query->id] = 0;
-	queries_buffer[active_query->id + MAX_QUERIES_NUM] = 0;
-	queries_buffer[active_query->id + MAX_QUERIES_NUM * 2] = 0;
-	queries_buffer[active_query->id + MAX_QUERIES_NUM * 3] = 0;
+	queries_buffer[active_query->id + RIO_VIS_NUM] = 0;
+	queries_buffer[active_query->id + RIO_VIS_NUM * 2] = 0;
+	queries_buffer[active_query->id + RIO_VIS_NUM * 3] = 0;
 	active_query->mode = target;
 	sceGxmSetFrontVisibilityTestIndex(gxm_context, active_query->id);
 	sceGxmSetBackVisibilityTestIndex(gxm_context, active_query->id);
@@ -177,14 +272,14 @@ void glGetQueryObjectiv(GLuint id, GLenum pname, GLint *params) {
 			scene_reset();
 			sceGxmNotificationWait(&query_fence);
 		}
-		*params = queries_buffer[q->id] + queries_buffer[q->id + MAX_QUERIES_NUM] + queries_buffer[q->id + MAX_QUERIES_NUM * 2] + queries_buffer[q->id + MAX_QUERIES_NUM * 3];
+		*params = queries_buffer[q->id] + queries_buffer[q->id + RIO_VIS_NUM] + queries_buffer[q->id + RIO_VIS_NUM * 2] + queries_buffer[q->id + RIO_VIS_NUM * 3];
 		if (q->mode != GL_SAMPLES_PASSED) {
 			*params = *params > 0 ? GL_TRUE : GL_FALSE;
 		}
 		break;
 	case GL_QUERY_RESULT_NO_WAIT:
 		if (q->sync <= *query_fence.address) {
-			*params = queries_buffer[q->id] + queries_buffer[q->id + MAX_QUERIES_NUM] + queries_buffer[q->id + MAX_QUERIES_NUM * 2] + queries_buffer[q->id + MAX_QUERIES_NUM * 3];
+			*params = queries_buffer[q->id] + queries_buffer[q->id + RIO_VIS_NUM] + queries_buffer[q->id + RIO_VIS_NUM * 2] + queries_buffer[q->id + RIO_VIS_NUM * 3];
 			if (q->mode != GL_SAMPLES_PASSED) {
 				*params = *params > 0 ? GL_TRUE : GL_FALSE;
 			}
@@ -213,14 +308,14 @@ void glGetQueryObjectuiv(GLuint id, GLenum pname, GLuint *params) {
 			scene_reset();
 			sceGxmNotificationWait(&query_fence);
 		}
-		*params = queries_buffer[q->id] + queries_buffer[q->id + MAX_QUERIES_NUM] + queries_buffer[q->id + MAX_QUERIES_NUM * 2] + queries_buffer[q->id + MAX_QUERIES_NUM * 3];
+		*params = queries_buffer[q->id] + queries_buffer[q->id + RIO_VIS_NUM] + queries_buffer[q->id + RIO_VIS_NUM * 2] + queries_buffer[q->id + RIO_VIS_NUM * 3];
 		if (q->mode != GL_SAMPLES_PASSED) {
 			*params = *params > 0 ? GL_TRUE : GL_FALSE;
 		}
 		break;
 	case GL_QUERY_RESULT_NO_WAIT:
 		if (q->sync <= *query_fence.address) {
-			*params = queries_buffer[q->id] + queries_buffer[q->id + MAX_QUERIES_NUM] + queries_buffer[q->id + MAX_QUERIES_NUM * 2] + queries_buffer[q->id + MAX_QUERIES_NUM * 3];
+			*params = queries_buffer[q->id] + queries_buffer[q->id + RIO_VIS_NUM] + queries_buffer[q->id + RIO_VIS_NUM * 2] + queries_buffer[q->id + RIO_VIS_NUM * 3];
 			if (q->mode != GL_SAMPLES_PASSED) {
 				*params = *params > 0 ? GL_TRUE : GL_FALSE;
 			}

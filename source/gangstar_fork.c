@@ -47,10 +47,12 @@ static int helper(SceSize size, void *argument) {
     for (;;) { sceKernelWaitSema(wake, 1, 0); while (claim_and_run()) {} }
     return 0;
 }
+SceUID gangstar_fork_threads[2];         // for the freeze notes
 static int start_helper(unsigned i) {
     // Same priority as the frame thread (160), free to use any of its three cores.
     SceUID id = sceKernelCreateThread(i ? "gangstar_fork1" : "gangstar_fork0", helper, 160, 32 * 1024, 0,
         SCE_KERNEL_CPU_MASK_USER_ALL, 0);
+    if (i < 2) gangstar_fork_threads[i] = id;
     return id >= 0 && sceKernelStartThread(id, 0, 0) >= 0;
 }
 static int prepare(void) { wake = sceKernelCreateSema("gangstar_fork", 0, 0, 0x7fffffff, 0); return wake >= 0; }

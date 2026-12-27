@@ -351,6 +351,10 @@ static uint32_t dispatch(unsigned kind, const uint32_t *regs, const uint8_t *fra
         return resume[kind];   // the engine's own loop runs and writes the real output
     }
     ++runs[kind]; vertices[kind] += job.verts;
+#ifdef GANGSTAR_HIDDEN_CHECK
+    { void gangstar_hidden_check_skin(const void *, unsigned, unsigned);
+      gangstar_hidden_check_skin(job.dst[0], (unsigned)job.dst_stride[0], job.verts); }
+#endif
     skin_job(&job);
     return so_mod.text_base + exits[kind];
 }

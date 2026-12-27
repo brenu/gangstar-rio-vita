@@ -57,6 +57,7 @@ const SceGxmProgramParameter *clear_depth;
 const SceGxmProgramParameter *clear_color;
 SceGxmVertexProgram *clear_vertex_program_patched;
 SceGxmFragmentProgram *clear_fragment_program_patched;
+SceGxmFragmentProgram *rio_vis_fragment_program; // Leaves the picture as it is, for the rectangle tests
 SceGxmFragmentProgram *clear_fragment_program_float_patched;
 
 SceGxmShaderPatcherId blit_vertex_id;
@@ -118,6 +119,15 @@ static uint8_t *circular_data_pool_limit;
 #endif
 extern void gangstar_vertex_pool_report(unsigned,unsigned,unsigned,unsigned) __attribute__((weak));
 uint32_t circular_data_pool_size = CIRCULAR_POOL_SIZE_DEF;
+#ifndef CIRCULAR_POOL_SPEEDHACK
+/* Takes memory for good from the end of the first per-frame pool. */
+void *vglRioTakeFromPool(uint32_t bytes) {
+	const uintptr_t end = ((uintptr_t)circular_data_pool_limit[0] - bytes) & ~(uintptr_t)255;
+	if (!circular_data_pool[0] || end < (uintptr_t)circular_data_pool[0] + circular_data_pool_size / gxm_display_buffer_count / 2 || end < (uintptr_t)circular_data_pool_ptr[0]) return NULL;
+	circular_data_pool_limit[0] = (uint8_t *)end;
+	return (void *)end;
+}
+#endif
 uint8_t *vgl_reserve_data_pool(uint32_t size) {
 #if defined(RIO_SELECTIVE_VERTEX_COPY) && !defined(CIRCULAR_POOL_SPEEDHACK)
  // Selective snapshots copy only fetched bytes, including byte/short tails.
@@ -287,6 +297,13 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
 	clear_color = sceGxmProgramFindParameterByName(gxm_program_clear_f, "u_clear_color");
 	{ patch_vertex_program(gxm_shader_patcher, clear_vertex_id, NULL, 0, NULL, 0, &clear_vertex_program_patched); }
 	{ patch_fragment_program(gxm_shader_patcher, clear_fragment_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, msaa_mode, NULL, NULL, &clear_fragment_program_patched); }
+	{
+		// 0 * new + 1 * old. Opaque rectangles would replace each other, and only the last one would be counted.
+		static const SceGxmBlendInfo no_colour = {
+			.colorMask = SCE_GXM_COLOR_MASK_ALL, .colorFunc = SCE_GXM_BLEND_FUNC_ADD, .alphaFunc = SCE_GXM_BLEND_FUNC_ADD,
+			.colorSrc = SCE_GXM_BLEND_FACTOR_ZERO, .colorDst = SCE_GXM_BLEND_FACTOR_ONE, .alphaSrc = SCE_GXM_BLEND_FACTOR_ZERO, .alphaDst = SCE_GXM_BLEND_FACTOR_ONE};
+		patch_fragment_program(gxm_shader_patcher, clear_fragment_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, msaa_mode, &no_colour, NULL, &rio_vis_fragment_program);
+	}
 	{ patch_fragment_program(gxm_shader_patcher, clear_fragment_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4, msaa_mode, NULL, NULL, &clear_fragment_program_float_patched); }
 
 #ifndef SKIP_SPLASHSCREEN

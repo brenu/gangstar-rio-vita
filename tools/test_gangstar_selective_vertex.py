@@ -1,7 +1,7 @@
 """Exercise actual scratch-range classification and snapshot production code."""
 from pathlib import Path
 import subprocess,os
-src=Path('lib/vitagl/source/custom_shaders.c').read_text();a=src.index('static GLboolean rio_has_client_stream(');b=src.index('\n#endif',src.index('static GLboolean rio_snapshot_streams_impl(',a))
+src=Path('lib/vitagl/source/custom_shaders.c').read_text();a=src.index('static GLboolean rio_has_client_stream(');b=src.index('\n#endif',src.index('static GLboolean rio_snapshot_streams(',a))
 prefix=r'''
 #include <stdint.h>
 #include <stddef.h>
@@ -144,8 +144,8 @@ int main(void){program p={3,{2,0,1}};unsigned char scratch[512],uv[512],before[5
 }
 '''
 p=Path('work/tests/selective_vertex.c');p.write_text(prefix+src[a:b]+main)
-for sanitize in (False,True):
- cmd=['cc','-std=c11','-O1' if sanitize else '-O2','-Wall','-Wextra','-Werror']
+for sanitize,ahead in ((False,False),(True,False),(False,True),(True,True)):
+ cmd=['cc','-std=gnu11','-O1' if sanitize else '-O2','-Wall','-Wextra','-Werror','-Ilib/vitagl/source']+(['-DRIO_VERTEX_COPY_AHEAD'] if ahead else [])
  if sanitize:cmd+=['-fsanitize=address,undefined']
  subprocess.run(cmd+[str(p),'-o','work/tests/selective_vertex'],check=True)
  subprocess.run(['work/tests/selective_vertex'],check=True,env={**os.environ,'ASAN_OPTIONS':'detect_leaks=0'})

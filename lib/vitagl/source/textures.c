@@ -1795,6 +1795,41 @@ void _glCompressedTexImage2D(texture *tex, GLenum target, GLint level, GLenum in
 	}
 }
 
+/* A whole ETC1 chain written by the port on another thread: power-of-two levels in
+ * GPU order, one behind the other, as gpu_alloc_compressed_texture lays them out. */
+void vglEtc1ChainFree(void *data) {
+	vgl_free(data);
+}
+// Leaves the texture as uploading every level of the chain would. 0: nothing changed.
+int vglEtc1ChainInstall(GLuint name, void *data, uint32_t width, uint32_t height, uint32_t levels) {
+	texture *tex = &texture_slots[name];
+	if (!name || name >= TEXTURES_NUM || tex->status != TEX_VALID || !tex->data || tex->format != SCE_GXM_TEXTURE_FORMAT_ETC1_1BGR)
+		return 0;
+	gpu_free_texture_data(tex); // through the garbage collector: the GPU may still be reading it
+	tex->mip_count = levels;
+#ifdef VGL_ETC1_OOM_FALLBACK
+	tex->compressed_mip_failed = 0;
+	tex->etc1_base.pending = tex->etc1_base.skip = 0;
+#endif
+	vglInitSwizzledTexture(&tex->gxm_tex, data, tex->format, width, height, tex->use_mips ? tex->mip_count : 0);
+	tex->palette_data = NULL;
+	tex->data = data;
+#ifndef TEXTURES_SPEEDHACK
+	tex->last_frame = OBJ_NOT_USED;
+#endif
+#ifdef HAVE_TEX_CACHE
+	mark_as_cacheable(tex)
+#endif
+	vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
+	vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
+	vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
+	vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
+	vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
+	vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
+	vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 1);
+	return 1;
+}
+
 /*
  * ------------------------------
  * - IMPLEMENTATION STARTS HERE -

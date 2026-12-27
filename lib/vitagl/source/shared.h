@@ -60,7 +60,8 @@
 #define LEGACY_NT_VERTEX_STRIDE 22 // Vertex stride for GL1 immediate draw pipeline without texturing
 #define MAX_LIGHTS_NUM 8 // Maximum number of allowed light sources for ffp
 #define MAX_IDX_NUMBER 0xC000 // Maximum allowed number of indices per draw call for glDrawArrays
-#define MAX_QUERIES_NUM (128) // Maximum number of usable occlusion queries
+#define MAX_QUERIES_NUM (250) // Maximum number of usable occlusion queries (ids are 8 bits, 255 is free)
+#define RIO_VIS_NUM (2048) // Results: the queries, then the rectangle tests
 
 #define OBJ_NOT_USED 0xFFFFFFFF // Flag for not yet used objects
 #define OBJ_CACHED 0xFFFFFFFE // Flag for file cached objects

@@ -63,6 +63,21 @@ int rio_archive_cache_init_blocks(RioArchiveCache *cache, void *memory, unsigned
     return result;
 }
 
+// Every block of the range is in the cache (read ahead by a loading thread).
+static int all_cached(RioArchiveCache *cache, int archive, uint64_t offset, size_t count) {
+    const uint64_t first = offset / RIO_CACHE_BLOCK_SIZE, last = (offset + count - 1) / RIO_CACHE_BLOCK_SIZE;
+    uint64_t present = 0;
+    if (last - first >= cache->block_count) return 0;
+    pthread_mutex_lock(&cache->lock);
+    for (unsigned i = 0; i < cache->block_count; ++i) {
+        const RioArchiveBlock *b = &cache->blocks[i];
+        const uint64_t at = b->offset / RIO_CACHE_BLOCK_SIZE;
+        present += b->valid && !b->loading && b->archive == archive && at >= first && at <= last;
+    }
+    pthread_mutex_unlock(&cache->lock);
+    return present == last - first + 1;
+}
+
 ssize_t rio_archive_cache_read(RioArchiveCache *cache, int archive, uint64_t file_size,
     void *destination, size_t count, uint64_t offset, RioArchiveReadAt read_at, void *context) {
     if (count > SIZE_MAX / 2) { errno = EINVAL; return -1; }
@@ -77,7 +92,7 @@ ssize_t rio_archive_cache_read(RioArchiveCache *cache, int archive, uint64_t fil
     // immutable, so read the block-aligned middle directly into the caller's
     // buffer. Each physical read stays at the existing 256 KiB batch size so
     // audio streaming still interleaves between them.
-    const int direct = count >= RIO_CACHE_DIRECT_MIN;
+    const int direct = count >= RIO_CACHE_DIRECT_MIN && !all_cached(cache, archive, offset, count);
     while (done < count) {
         uint64_t block_offset = offset / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE;
         size_t within = (size_t)(offset - block_offset);

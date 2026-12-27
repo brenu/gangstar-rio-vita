@@ -42,7 +42,11 @@
 
 // PARKED: placeholder not uploaded yet (the engine may upload lazily). No data
 // is held; a later claim queues the full read again.
-enum { RIO_ATLAS_FREE, RIO_ATLAS_QUEUED, RIO_ATLAS_READING, RIO_ATLAS_READY, RIO_ATLAS_FAILED, RIO_ATLAS_PARKED };
+enum { RIO_ATLAS_FREE, RIO_ATLAS_QUEUED, RIO_ATLAS_READING, RIO_ATLAS_READY, RIO_ATLAS_FAILED, RIO_ATLAS_PARKED,
+    // Large chains: another thread fills their graphics memory (COPYING); once
+    // STAGED the frame thread only points the texture at it.
+    RIO_ATLAS_COPYING, RIO_ATLAS_STAGED };
+#define RIO_ATLAS_STAGE_MIN (64u * 1024u)   // smaller chains are uploaded directly
 
 typedef struct {
     int state, cancelled, archive;
@@ -60,6 +64,7 @@ typedef struct {
     int lightmap;                       // full lightmap: the worker copies it from the source cache when there
     int swizzled;                       // data levels already in GPU (swizzled) order
     unsigned char *data;                // full entry once READY (owned)
+    void *gpu;                          // its graphics memory while COPYING or STAGED (owned)
 } RioAtlasJob;
 
 typedef struct {
@@ -93,10 +98,13 @@ static inline int rio_atlas_reserve(RioAtlasTable *t) {
     return oldest;
 }
 static inline uint32_t rio_atlas_job_bytes(const RioAtlasJob *j) { return 128u + j->read_size; }
+static inline int rio_atlas_loaded(const RioAtlasJob *j) {
+    return j->data && (j->state == RIO_ATLAS_READY || j->state == RIO_ATLAS_COPYING || j->state == RIO_ATLAS_STAGED);
+}
 static inline size_t rio_atlas_ready_bytes(const RioAtlasTable *t) {
     size_t n = 0;
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i)
-        if (t->jobs[i].state == RIO_ATLAS_READY && t->jobs[i].data) n += rio_atlas_job_bytes(&t->jobs[i]);
+        if (rio_atlas_loaded(&t->jobs[i])) n += rio_atlas_job_bytes(&t->jobs[i]);
     return n;
 }
 static inline unsigned rio_atlas_ready_count(const RioAtlasTable *t) {
@@ -163,22 +171,25 @@ static inline void rio_atlas_forget_names(RioAtlasTable *t, int count, const uns
     }
 }
 
-// Frame step: the slot of a job ready to swap (claimed, loaded, alive), or -1.
+// Frame step: the slot of a job ready to swap (claimed, loaded, alive; STAGED ones first), or -1.
 // Parks unclaimed jobs (dropping their data), retires cancelled, failed and
 // long-parked ones. `release` frees a job's data. The worker only touches
-// QUEUED/READING jobs, so READING is left alone here.
+// QUEUED/READING jobs and the copier COPYING ones, so those two are left alone here.
 static inline int rio_atlas_step(RioAtlasTable *t, uint64_t now_us, void (*release)(RioAtlasJob *)) {
     int ready = -1;
     for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) {
         RioAtlasJob *j = &t->jobs[i];
-        if (j->state == RIO_ATLAS_FREE || j->state == RIO_ATLAS_READING) continue;
+        if (j->state == RIO_ATLAS_FREE || j->state == RIO_ATLAS_READING || j->state == RIO_ATLAS_COPYING) continue;
         uint64_t age = now_us - j->born_us;
         if (j->state == RIO_ATLAS_FAILED || j->cancelled) {
             if (j->state == RIO_ATLAS_FAILED) ++t->failed;
             release(j); *j = (RioAtlasJob){0}; continue;
         }
         if (j->gl) {
-            if (j->state == RIO_ATLAS_READY && (ready < 0 || j->claimed_us < t->jobs[ready].claimed_us)) ready = (int)i;
+            if (j->state != RIO_ATLAS_READY && j->state != RIO_ATLAS_STAGED) continue;
+            const RioAtlasJob *best = ready < 0 ? NULL : &t->jobs[ready];
+            const int staged = j->state == RIO_ATLAS_STAGED, best_staged = best && best->state == RIO_ATLAS_STAGED;
+            if (!best || staged > best_staged || (staged == best_staged && j->claimed_us < best->claimed_us)) ready = (int)i;
             continue;
         }
         if (j->state == RIO_ATLAS_PARKED) {

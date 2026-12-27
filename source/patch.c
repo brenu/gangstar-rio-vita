@@ -568,6 +568,15 @@ void so_patch(void) {
     gangstar_review_popup_guard();
     gangstar_spawn_gc_guard();
     gangstar_wait_get_in_guard();
+#ifdef GANGSTAR_NAME_INDEX
+    { void gangstar_name_index_install(void); gangstar_name_index_install(); }
+#endif
+#if defined(GANGSTAR_MODEL_PREREAD) || (defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5)
+    { void gangstar_model_preread_install(void); gangstar_model_preread_install(); }
+#endif
+#ifdef GANGSTAR_RECLAIM_NO_WAIT
+    { void gangstar_reclaim_install(void); gangstar_reclaim_install(); }
+#endif
 #ifdef GANGSTAR_FIND_RANDOM_THROTTLE
     { void gangstar_find_random_install(void); gangstar_find_random_install(); }
 #endif
@@ -596,7 +605,7 @@ void so_patch(void) {
 #ifdef GANGSTAR_REPEAT_CENSUS
     { void gangstar_repeat_census_install(void); gangstar_repeat_census_install(); }
 #endif
-#ifndef GANGSTAR_RELEASE_BUILD
+#if !defined(GANGSTAR_RELEASE_BUILD) || (defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5)
     { void gangstar_script_trace_install(void); gangstar_script_trace_install(); }
 #endif
 #if defined(GANGSTAR_STATIC_QUERY_MEMO) && !defined(GANGSTAR_REPEAT_CENSUS)
@@ -617,8 +626,32 @@ void so_patch(void) {
 #ifdef GANGSTAR_SKY_TIMING
     { void gangstar_sky_timing_install(void); gangstar_sky_timing_install(); }
 #endif
-#ifdef GANGSTAR_FUNC_TIMING
-    { void gangstar_func_timing_install(void); gangstar_func_timing_install(); }
+#ifdef GANGSTAR_OCCLUSION
+    { void gangstar_occlusion_install(void); gangstar_occlusion_install(); }
+#endif
+#ifdef GANGSTAR_ANIM_WALK
+    { void gangstar_anim_walk_install(void); gangstar_anim_walk_install(); }
+#endif
+#ifdef GANGSTAR_MATERIAL_COPY
+    { void gangstar_material_copy_install(void); gangstar_material_copy_install(); }
+#endif
+#ifdef GANGSTAR_KEPT_LISTS
+    { void gangstar_kept_lists_install(void); gangstar_kept_lists_install(); }
+#endif
+#ifdef GANGSTAR_TEXT_CACHE
+    { void gangstar_text_cache_install(void); gangstar_text_cache_install(); }
+#endif
+#ifdef GANGSTAR_GL_QUEUE
+    { void gangstar_glq_patch(void); gangstar_glq_patch(); }
+#endif
+#ifdef GANGSTAR_SKY_VIEW
+    { void gangstar_sky_view_install(void); gangstar_sky_view_install(); }
+#endif
+#ifdef GANGSTAR_HIDDEN_CHECK
+    { void gangstar_hidden_check_install(void); gangstar_hidden_check_install(); }
+#endif
+#ifdef GANGSTAR_TEST_SPOT
+    { void gangstar_test_spot_install(void); gangstar_test_spot_install(); }
 #endif
 #ifdef GANGSTAR_PHYSICS_WALK
     { void gangstar_physics_walk_install(void); gangstar_physics_walk_install(); }
@@ -649,4 +682,8 @@ void so_patch(void) {
 	gangstar_native_startup_install();
 	// Must run last: it only hooks functions whose prologue is still original.
 	gangstar_native_profile_install();
+#ifdef GANGSTAR_FUNC_TIMING
+    // After every hook of the port: one that finds the timer in its place is not installed.
+    { void gangstar_func_timing_install(void); gangstar_func_timing_install(); }
+#endif
 }

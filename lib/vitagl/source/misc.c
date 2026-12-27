@@ -348,11 +348,15 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
 		skip_viewport_override = GL_FALSE;
 }
 
+float rio_near_range = 1.0f; // End of the last depth range that began at 0, for the rectangle tests
+
 void glDepthRange(GLdouble nearVal, GLdouble farVal) {
 	THREAD_SAFE()
 
 	z_port = (farVal + nearVal) / 2.0f;
 	z_scale = (farVal - nearVal) / 2.0f;
+	if (nearVal == 0)
+		rio_near_range = farVal;
 	vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, z_port, z_scale);
 }
 
@@ -361,6 +365,8 @@ void glDepthRangef(GLfloat nearVal, GLfloat farVal) {
 
 	z_port = (farVal + nearVal) / 2.0f;
 	z_scale = (farVal - nearVal) / 2.0f;
+	if (nearVal == 0)
+		rio_near_range = farVal;
 	vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, z_port, z_scale);
 }
 
@@ -371,6 +377,8 @@ void glDepthRangex(GLfixed _nearVal, GLfixed _farVal) {
 	GLfloat farVal = (float)_farVal / 65536.0f;
 	z_port = (farVal + nearVal) / 2.0f;
 	z_scale = (farVal - nearVal) / 2.0f;
+	if (nearVal == 0)
+		rio_near_range = farVal;
 	vglSetViewport(gxm_context, x_port, x_scale, y_port, y_scale, z_port, z_scale);
 }
 

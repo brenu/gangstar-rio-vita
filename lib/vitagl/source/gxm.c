@@ -632,10 +632,22 @@ void start_shader_patcher(void) {
 	sceGxmShaderPatcherCreate(&shader_patcher_params, &gxm_shader_patcher);
 }
 
+// Diagnostic builds only: told how long each step of changing GPU scene took (0 end, 1 begin, 2 the rest).
+extern void gangstar_scene_step(unsigned step, unsigned us, int width, int height) __attribute__((weak));
+extern void gangstar_scene_handed(uint32_t, const volatile unsigned *, unsigned, unsigned) __attribute__((weak)); // Timing builds only
+static unsigned rio_scene_width, rio_scene_height;
+#define RIO_SCENE_CLOCK() (gangstar_scene_step ? sceKernelGetProcessTimeLow() : 0)
+
 static inline __attribute__((always_inline)) void scene_end(void) {
 	// Ends current gxm scene
 	query_fence.value++;
-	sceGxmEndScene(gxm_context, NULL, &query_fence);
+	const uint32_t rio_began = RIO_SCENE_CLOCK();
+	SceGxmNotification rio_shapes = {query_fence.address + 1, query_fence.value}; // Timing builds: when the vertex half is done
+	sceGxmEndScene(gxm_context, gangstar_scene_handed ? &rio_shapes : NULL, &query_fence);
+	if (gangstar_scene_handed)
+		gangstar_scene_handed(query_fence.value, query_fence.address, rio_scene_width, rio_scene_height);
+	if (gangstar_scene_step)
+		gangstar_scene_step(0, sceKernelGetProcessTimeLow() - rio_began, 0, 0);
 	if (system_app_mode && vsync_interval)
 		sceDisplayWaitVblankStartMulti(vsync_interval);
 }
@@ -675,6 +687,7 @@ void scene_reset(void) {
 #endif
 
 		// Starting drawing scene
+		const uint32_t rio_began = RIO_SCENE_CLOCK();
 		is_rendering_display = !active_write_fb;
 		if (is_rendering_display) { // Default framebuffer is used
 			if (system_app_mode) {
@@ -744,6 +757,12 @@ void scene_reset(void) {
 				vgl_log("%s:%d Scene reset failed due to sceGxmBeginScene erroring (%s) on framebuffer 0x%08X.\n", __FILE__, __LINE__, get_gxm_error_literal(r), active_write_fb);
 #endif
 		}
+
+		rio_scene_width = active_write_fb ? active_write_fb->width : DISPLAY_WIDTH;
+		rio_scene_height = active_write_fb ? active_write_fb->height : DISPLAY_HEIGHT;
+		const uint32_t rio_opened = RIO_SCENE_CLOCK();
+		if (gangstar_scene_step)
+			gangstar_scene_step(1, rio_opened - rio_began, active_write_fb ? active_write_fb->width : DISPLAY_WIDTH, active_write_fb ? active_write_fb->height : DISPLAY_HEIGHT);
 
 		// Setting back current viewport if enabled cause sceGxm will reset it at sceGxmEndScene call
 		if (old_framebuffer != in_use_framebuffer) {

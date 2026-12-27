@@ -216,6 +216,10 @@ void gangstar_compressed_tex_image(GLenum target, GLint level, GLenum format, GL
     discard_stale_gl_error("glCompressedTexImage2D");
     glCompressedTexImage2D(target, level, format, width, height, border, size, data);
 #ifdef GANGSTAR_ATLAS_STREAMING
+#ifdef GANGSTAR_GL_QUEUE
+    if (!gangstar_glq_is_worker())   // queued: noted when recorded, with the engine's own copy
+#endif
+    {
 #ifndef GANGSTAR_RELEASE_BUILD
     { GLint traced = 0; glGetIntegerv(GL_TEXTURE_BINDING_2D, &traced);
       gangstar_atlas_stream_trace_upload((unsigned)level, format, (unsigned)width, (unsigned)height,
@@ -225,6 +229,7 @@ void gangstar_compressed_tex_image(GLenum target, GLint level, GLenum format, GL
         GLint bound = 0; glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
         gangstar_atlas_stream_uploaded(0, format, (uint32_t)size, data, (unsigned)bound);
     }
+    }
 #endif
     texture_level(began, level, width, height);
     uint64_t elapsed=finish(RIO_ASSET_TEXTURE,began,size>0?(uint64_t)size:0);(void)elapsed;
@@ -232,10 +237,19 @@ void gangstar_compressed_tex_image(GLenum target, GLint level, GLenum format, GL
         upload_call(3,began,elapsed,level,format,0,format,width,height,data,(uintptr_t)__builtin_return_address(0));
     }
 }
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+unsigned rio_inflate_frame_us; int gangstar_wait_is_main(void);
+#endif
 int gangstar_inflate(z_streamp stream, int flush) {
     uint64_t began = start();
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+    const uint64_t inflate_began = sceKernelGetProcessTimeWide();
+#endif
     uInt before = stream ? stream->avail_out : 0;
     int result = inflate(stream, flush);
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+    if (gangstar_wait_is_main()) rio_inflate_frame_us += (unsigned)(sceKernelGetProcessTimeWide() - inflate_began);
+#endif
     uint64_t bytes = stream && stream->avail_out <= before ? before - stream->avail_out : 0;
     finish(RIO_ASSET_ZLIB, began, bytes);
     return result;

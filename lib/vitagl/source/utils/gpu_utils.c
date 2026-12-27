@@ -1222,3 +1222,21 @@ void gpu_alloc_planar_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format
 #endif
 	}
 }
+
+// Memory for a whole ETC1 chain (see vglEtc1ChainInstall), as large as an upload
+// would reserve. Never collects garbage or waits for the GPU (NULL: no room).
+void *vglEtc1ChainAlloc(uint32_t width, uint32_t height, uint32_t levels) {
+	size_t size = 0;
+	uint32_t w = width, h = height;
+	for (uint32_t i = 0; i < levels; ++i) {
+		size += ((w + 3) / 4) * ((h + 3) / 4) * 8;
+		if (w > 1)
+			w >>= 1;
+		if (h > 1)
+			h >>= 1;
+	}
+#ifdef VGL_ETC1_RESERVE_MIPS
+	size = vgl_etc1_mip_reserve(1, 0, width, height, size);
+#endif
+	return gpu_alloc_mapped_aligned_for_gpu_inner(MEM_ALIGNMENT, size);
+}

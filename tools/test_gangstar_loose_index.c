@@ -38,6 +38,27 @@ int main(void) {
     snprintf(path,sizeof(path),"%ssaves/Missions.sav",root);
     rio_loose_index_mutation(path);assert(rio_loose_index_stats().absent==11);
     assert(!rio_loose_index_missing("_packEtc/foo") && !rio_loose_index_missing(NULL));
+    /* The game's own writes (trophies, a second save folder) keep the index on;
+       the written name itself becomes live, before the file exists. */
+    snprintf(path,sizeof(path),"%sandroidTrophy.dat",root);assert(rio_loose_index_missing(path));
+    rio_loose_index_mutation(path);assert(!rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s./ANDROIDTROPHY.DAT",root);assert(!rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%sandroidTrophy",root);assert(rio_loose_index_missing(path));   /* not a prefix match */
+    snprintf(path,sizeof(path),"%s./saves2/tracking_data1.dat",root);rio_loose_index_mutation(path);
+    assert(!rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%ssaves2",root);assert(!rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s./ground_alpha.tga",root);assert(rio_loose_index_missing(path));
+    snprintf(path,sizeof(path),"%s_packEtc/ground.tga",root);assert(rio_loose_index_missing(path));
+    { RioLooseIndexStats kept=rio_loose_index_stats();assert(kept.absent==11 && !kept.invalidations); }
+    /* Uncertain writes still turn everything off. */
+    snprintf(path,sizeof(path),"%ssaves2/../_packEtc/x",root);rio_loose_index_mutation(path);
+    assert(!rio_loose_index_stats().absent);
+    assert(rio_loose_index_init(root)==11);
+    /* More new names than fit: only the single-name answers stop. */
+    for(int i=0;i<70;++i){snprintf(path,sizeof(path),"%snew%02d",root,i);rio_loose_index_mutation(path);}
+    snprintf(path,sizeof(path),"%sunseen.tga",root);assert(!rio_loose_index_missing(path));
+    assert(rio_loose_index_stats().absent==3);
+    assert(rio_loose_index_init(root)==11);
     snprintf(asset,sizeof(asset),"%s_packEtc",root);
     rio_loose_index_mutation(asset);assert(!rio_loose_index_stats().absent);
     assert(!mkdir(asset,0700));

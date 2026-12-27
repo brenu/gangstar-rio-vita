@@ -136,6 +136,9 @@ void fatal_error(const char *fmt, ...) {
     va_end(list);
 
     l_fatal("%s", string);
+#ifdef GANGSTAR_SAVE_WRITER
+    { int rio_save_finish(unsigned); rio_save_finish(2000); }
+#endif
     // This startup diagnostic runs unattended through VitaCompanion.
     // Preserve the failure in port.log and release the process for the next run.
     gangstar_log_finish();

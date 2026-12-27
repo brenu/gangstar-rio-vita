@@ -31,6 +31,7 @@ extern const SceGxmProgramParameter *clear_position;
 extern const SceGxmProgramParameter *clear_depth;
 extern const SceGxmProgramParameter *clear_color;
 extern SceGxmVertexProgram *clear_vertex_program_patched;
+extern SceGxmFragmentProgram *rio_vis_fragment_program;
 extern SceGxmFragmentProgram *clear_fragment_program_patched;
 extern SceGxmFragmentProgram *clear_fragment_program_float_patched;
 

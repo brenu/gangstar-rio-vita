@@ -48,6 +48,26 @@ void rio_atlas_test_swap(RioAtlasJob *job) {
     }
 }
 
+extern int rio_atlas_test_staging, rio_atlas_test_no_memory;
+static unsigned installs, refuse_install;
+int rio_atlas_test_install(RioAtlasJob *job, uint32_t width, uint32_t height, uint32_t levels) {
+    if (refuse_install) return 0;
+    ++installs; swapped_gl = job->gl; swapped_drop = job->drop;
+    const uint32_t skip = job->drop ? rio_atlas_level_bytes(2048, 2048) : 0;
+    assert(job->full && width == 2048u >> job->drop && height == width && levels == 12 - job->drop);
+    assert(job->state == RIO_ATLAS_STAGED && !memcmp(job->gpu, expected + 128 + skip, expected_size - 128 - skip));
+    free(job->gpu); return 1;   // the texture owns it now
+}
+static void settle_copier(void) {
+    for (unsigned spins = 0; spins < 20000; ++spins) {
+        RioAtlasTable t = gangstar_atlas_stream_stats(); unsigned copying = 0;
+        for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) copying += t.jobs[i].state == RIO_ATLAS_COPYING;
+        if (!copying) return;
+        struct timespec pause = {0, 200000}; nanosleep(&pause, NULL);
+    }
+    assert(!"copier stuck");
+}
+
 static uint32_t chain_bytes(uint32_t edge, unsigned levels) {
     uint32_t total = 0;
     for (unsigned i = 0; i < levels; ++i) { total += rio_atlas_level_bytes(edge, edge); if (edge > 1) edge >>= 1; }
@@ -144,6 +164,34 @@ int main(void) {
         free(placeholder);
         // A placeholder edge not below the target is refused.
         assert(!gangstar_atlas_stream_open(0, 0, size, 512, 512, &length));
+    }
+
+    // Staged: one frame hands the chain to the copier, a later one installs it.
+    {
+        const unsigned swaps_before = swaps, cancelled_before = gangstar_atlas_stream_stats().cancelled;
+        rio_atlas_test_staging = 1;
+        for (unsigned way = 0; way < 6; ++way) {   // 0 whole, 1 top level skipped, 2 no memory, 3 refused, 4 deleted while copying, 5 deleted after
+            placeholder = gangstar_atlas_stream_open(0, 0, size, 0, 256, &length); assert(placeholder);
+            const unsigned gl = 300 + way, direct = swaps, before = installs;
+            if (way == 1) gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, rio_atlas_level_bytes(128, 128), placeholder + 128 + level0, gl);
+            else gangstar_atlas_stream_uploaded(0, RIO_ATLAS_FORMAT, level0, placeholder + 128, gl);
+            settle_worker(1); rio_atlas_test_no_memory = way == 2; refuse_install = way == 3;
+            gangstar_atlas_stream_frame();
+            assert(swaps == direct + (way == 2) && installs == before);
+            if (way == 4) gangstar_atlas_stream_deleted(1, &gl);
+            settle_copier();
+            if (way == 5) gangstar_atlas_stream_deleted(1, &gl);
+            gangstar_atlas_stream_frame();
+            assert(installs == before + (way < 2) && swaps == direct + (way == 2 || way == 3));
+            if (way < 4) assert(swapped_gl == gl && swapped_drop == (way == 1));
+            RioAtlasTable t = gangstar_atlas_stream_stats();
+            for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i) assert(t.jobs[i].state == RIO_ATLAS_FREE && !t.jobs[i].gpu);
+            free(placeholder);
+        }
+        assert(gangstar_atlas_stream_stats().cancelled == cancelled_before + 2);
+        rio_atlas_test_staging = 0; swaps = swaps_before;
+        // Keep the totals the checks below expect.
+        extern void rio_atlas_test_forget_cancelled(void); rio_atlas_test_forget_cancelled();
     }
 
     // Several small ready swaps go in one frame (up to RIO_ATLAS_SWAP_MAX).
@@ -243,5 +291,5 @@ int main(void) {
     }
 
     unlink(path); free(entry); free(second);
-    puts("Atlas streaming: tail placeholder plan, whole-level hash claim, worker read and one swap, engine-skipped top mip swaps without it, reduced 512 target from a 128 placeholder, cached headers on reopen, delete cancels, parked late claim swaps, park expiry, byte-bounded waiting buffers, several small swaps per frame, full-table and invalid-layout fallback passed");
+    puts("Atlas streaming: tail placeholder plan, whole-level hash claim, worker read and one swap, engine-skipped top mip swaps without it, reduced 512 target from a 128 placeholder, cached headers on reopen, delete cancels, parked late claim swaps, park expiry, byte-bounded waiting buffers, several small swaps per frame, staged copies with deletes and fallbacks, full-table and invalid-layout fallback passed");
 }

@@ -52,7 +52,27 @@ static uint64_t draw_reads(uint32_t vertex, uint64_t h) {
     }
     return h;
 }
+// A triangle list with a copy in GPU memory, and vertices that have settled.
+static uint8_t settled_block[512]; static uint16_t city_list[6], gpu_list[6]; static unsigned lists_drawn, settled_drawn;
+const uint16_t *glq_test_kept_list(const uint16_t *from, unsigned count, uint32_t *highest) {
+    if (from != city_list) return NULL;
+    assert(count == 6); memcpy(gpu_list, city_list, sizeof(gpu_list)); *highest = 21; return gpu_list;
+}
+int glq_test_settled(unsigned a, uintptr_t begin, uintptr_t end) {
+    (void)a; const uintptr_t at = (uintptr_t)settled_block;
+    if (begin < at || begin >= at + sizeof(settled_block)) return 0;
+    assert(end <= at + sizeof(settled_block)); return 1;
+}
 static void g_draw_elements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+    if (gangstar_glq_running()) {   // what vitaGL asks on the worker
+        uint32_t highest; const uint16_t *list = gangstar_glq_replay_list(&highest);
+        assert((list != NULL) == (indices == (const void *)city_list));
+        if (list) { assert(highest == 21); indices = list; ++lists_drawn; }
+        for (unsigned a = 0; a < GLQ_MAX_ATTRIBS; ++a) if (gl.attrib[a].enabled) {
+            const int inside = gl.attrib[a].pointer >= settled_block && gl.attrib[a].pointer < settled_block + sizeof(settled_block);
+            assert(gangstar_glq_replay_settled(a) == inside); settled_drawn += (unsigned)inside;
+        }
+    }
     const uint8_t *idx = gl.element_buffer ? gl.buffers[gl.element_buffer] + (uintptr_t)indices : indices;
     uint64_t h = 0xd00 + mode;
     for (GLsizei k = 0; k < count; ++k) {
@@ -69,6 +89,26 @@ static void g_draw_arrays(GLenum mode, GLint first, GLsizei count) {
 static int swaps;
 static void ordered(void *p) { note(0x1100 + *(unsigned *)p); free(p); }   // as the texture swaps: owns its argument
 static void g_tex_parameter(GLenum t, GLenum n, GLint v) { note(0x1200 + t * 3 + n * 5 + (unsigned)v); }
+// Textures and buffers: names are taken early, everything else keeps its order and contents.
+static GLuint next_name = 1, names_seen[4096]; static unsigned names_count; static int fail_upload; static unsigned uploads_told;
+static void g_gen(GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; ++i) out[i] = next_name++; }
+static unsigned order_of(GLuint name) {   // the names differ between runs: log the order they were first used in
+    for (unsigned i = 0; i < names_count; ++i) if (names_seen[i] == name) return i;
+    names_seen[names_count] = name; return names_count++;
+}
+static void g_bind_texture(GLenum t, GLuint n) { note(0x1300 + t + (n ? 100000 + order_of(n) : 0)); }
+static void g_active(GLenum u) { note(0x1400 + u); }
+static void g_delete_textures(GLsizei n, const GLuint *names) { for (GLsizei i = 0; i < n; ++i) note(0x1500 + order_of(names[i])); }
+static void g_compressed(GLenum t, GLint level, GLenum f, GLsizei w, GLsizei h, GLint b, GLsizei size, const void *d) { note(hash(0x1600 + t + level * 7 + f + w * 3 + h * 5 + b, d, (size_t)size)); }
+static void g_image(GLenum t, GLint level, GLint i, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum y, const void *d) { note(hash(0x1700 + t + level + i + w * 3 + h * 5 + b + f + y, d ? d : "", d ? (size_t)(w * h * 4) : 0)); }
+static void g_part(GLenum t, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum k, const void *d) { note(hash(0x1800 + t + level + x * 3 + y * 5 + w * 7 + h * 11 + f + k, d, (size_t)(w * h * 2))); }
+static void g_buffer_data(GLenum t, GLsizeiptr size, const void *d, GLenum u) { note(hash(0x1900 + t + u, d ? d : "", d ? (size_t)size : 0)); }
+static void g_parameterf(GLenum t, GLenum n, GLfloat v) { note(hash(0x1a00 + t * 3 + n, &v, 4)); }
+static void g_pixel_store(GLenum n, GLint v) { note(0x1b00 + n * 7 + (unsigned)v); }
+static GLenum g_get_error(void) { if (fail_upload) { fail_upload = 0; return 0x505; } return 0; }
+static uint64_t told_hash; static GLuint told_bound, deleted_early;
+void glq_test_texture_uploaded(GLenum f, uint32_t bytes, const void *d, GLuint bound) { (void)f; ++uploads_told; told_hash = hash(1, d, bytes); told_bound = bound; }
+void glq_test_texture_deleted(GLsizei n, const GLuint *names) { deleted_early = names[n - 1]; }
 static void g_swap(void) { note(0xf00 + swaps++); }
 
 /* -------------------------------------------- the engine's memory classes */
@@ -77,7 +117,7 @@ static uint8_t kept_block[1024]; static uint32_t kept_position; static unsigned 
 int glq_test_live(uintptr_t p) { return p >= (uintptr_t)kept_block && p < (uintptr_t)kept_block + sizeof(kept_block); }
 void glq_test_pin(uintptr_t p, uint32_t position) { assert(glq_test_live(p)); kept_position = position; ++kept_pins; }
 static void kept_reuse(void) {   // what the late release guarantees
-    while (gangstar_glq_running() && (int32_t)(kept_position - gangstar_glq_consumed()) > 0) usleep(5);
+    if (gangstar_glq_running() && (int32_t)(kept_position - gangstar_glq_consumed()) > 0) gangstar_glq_drain();   // as when the heap is full
 }
 static uint8_t heap_block[1024], *stack_lo, *stack_hi;
 int glq_test_extra_range(uintptr_t p, uintptr_t *end) {
@@ -98,6 +138,37 @@ static const uint8_t unchanging[64] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
 // One "engine frame". After each call the engine reuses its temporary memory.
 // The engine's stack is simulated by this frame's local array.
 #pragma GCC diagnostic ignored "-Wdangling-pointer"
+static void textures(unsigned round) {
+    static GLuint kept[200]; static unsigned count; GLuint name[3] = {0}, buffer = 0; static uint8_t pixels[3000];
+    if (!names_count) count = 0;
+    for (unsigned i = 0; i < sizeof(pixels); ++i) pixels[i] = (uint8_t)(i * 11 + round);
+    CALL(glGenTextures, 3, name); assert(name[0] && name[1] && name[2] && name[0] != name[1] && name[1] != name[2]);
+    CALL(glActiveTexture, 0x84C0u + round % 8); CALL(glBindTexture, 0x0DE1u, name[0]);
+    CALL(glCompressedTexImage2D, 0x0DE1u, 0, 0x8D64u, 64, 32, 0, 1024, pixels);
+    const uint64_t sent = hash(1, pixels, 1024); memset(pixels, 0xee, 1024);
+    if (gangstar_glq_running()) assert(told_hash == sent && told_bound == name[0]);
+    CALL(glTexImage2D, 0x0DE1u, 1, 0x1908, 16, 8, 0, 0x1908u, 0x1401u, pixels + 1024); memset(pixels + 1024, 0xdd, 512);
+    CALL(glTexImage2D, 0x0DE1u, 0, 0x1908, 16, 8, 0, 0x1908u, 0x1401u, NULL);
+    CALL(glTexSubImage2D, 0x0DE1u, 0, 1, 2, 10, 5, 0x1907u, 0x8363u, pixels + 2000); memset(pixels + 2000, 0xcc, 100);
+    {   // memory the engine deletes right after: read in place, deleted in order; and when it does not delete it after all
+        uint8_t *memory = malloc(5000); for (unsigned i = 0; i < 5000; ++i) memory[i] = (uint8_t)(i * 5 + round);
+        gangstar_glq_texture_leaving((uintptr_t)memory, 5000);
+        CALL(glTexImage2D, 0x0DE1u, 0, 0x1908, 32, 32, 0, 0x1908u, 0x1401u, memory); CALL(glTexImage2D, 0x0DE1u, 1, 0x1908, 16, 14, 0, 0x1908u, 0x1401u, memory + 4096);
+        if (round % 3 && !gangstar_glq_texture_delete((uintptr_t)memory, free)) { assert(!gangstar_glq_running()); free(memory); }
+        gangstar_glq_texture_left();
+        if (!(round % 3)) { memset(memory, 0xaa, 5000); free(memory); }
+    }
+    CALL(glTexParameterf, 0x0DE1u, 5u, 0.5f + (float)round);
+    assert(((GLenum (*)(void))glq_test_recorder("glGetError"))() == 0);
+    CALL(glPixelStorei, 0x0CF2u, 0);
+    CALL(glGenBuffers, 1, &buffer); assert(buffer);
+    CALL(glBufferData, GL_ARRAY_BUFFER, (GLsizeiptr)900, pixels + 2100, 0x88E4u); memset(pixels + 2100, 0xbb, 900);
+    CALL(glBindTexture, 0x0DE1u, name[1]); CALL(glBindTexture, 0x0DE1u, name[2]);
+    kept[count++] = name[1];
+    CALL(glDeleteTextures, 1, name); if (gangstar_glq_running()) assert(deleted_early == name[0]);
+    memset(name, 0xff, sizeof(name));
+    if (round % 5 == 4) { CALL(glDeleteTextures, (GLsizei)count, kept); memset(kept, 0xff, sizeof(kept)); count = 0; }
+}
 static void frame(unsigned seed) {
     uint8_t stack_vertices[256];
     stack_lo = stack_vertices; stack_hi = stack_vertices + sizeof(stack_vertices);
@@ -105,6 +176,7 @@ static void frame(unsigned seed) {
     for (unsigned round = 0; round < 12; ++round) {
         for (unsigned i = 0; i < sizeof(heap_block); ++i) heap_block[i] = (uint8_t)(i * 13 + round + seed);
         for (unsigned i = 0; i < sizeof(stack_vertices); ++i) stack_vertices[i] = (uint8_t)(i * 3 + round);
+        textures(round);
         CALL(glClearColor, 0.25f * round, 0.5f, 0.75f, 1.0f); CALL(glClear, 0x4100u);
         float uniform[8]; for (int i = 0; i < 8; ++i) uniform[i] = (float)(round * 10 + i);
         CALL(glUniform4fv, 3, 2, uniform); memset(uniform, 0x7f, sizeof(uniform));
@@ -120,6 +192,19 @@ static void frame(unsigned seed) {
         CALL(glDrawElements, 4u, 6, GL_UNSIGNED_SHORT, indices); memset(indices, 0xff, sizeof(indices));
         // The engine reuses this "UI" array right after the draw (small draw: must be copied).
         for (unsigned i = 0; i < 128; ++i) stable[i] = (uint8_t)(i * 31 + round);
+        // The city: settled vertices and a kept list. Nothing is copied, and the engine's list may change at once.
+        if (!round) for (unsigned i = 0; i < sizeof(settled_block); ++i) settled_block[i] = (uint8_t)(i * 11 + 5);
+        for (unsigned i = 0; i < 6; ++i) city_list[i] = (uint16_t)(i == 4 ? 21 : i * 2);
+        uint64_t before_city = stats.copied_bytes;
+        CALL(glVertexAttribPointer, 0u, 3, GL_FLOAT, 0, 20, settled_block + 8);
+        CALL(glDrawElements, 4u, 6, GL_UNSIGNED_SHORT, city_list); memset(city_list, 0xee, sizeof(city_list));
+        assert(stats.copied_bytes == before_city);
+        // The same vertices next to an array the engine reuses: only that one is copied.
+        for (unsigned i = 0; i < sizeof(stable); ++i) stable[i] = (uint8_t)(i * 29 + round);
+        CALL(glEnableVertexAttribArray, 1u); CALL(glVertexAttribPointer, 1u, 2, GL_FLOAT, 0, 8, stable);
+        uint16_t half[3] = {4, 0, 9};
+        CALL(glDrawElements, 4u, 3, GL_UNSIGNED_SHORT, half); memset(half, 0xff, sizeof(half)); memset(stable, 0x44, 80);
+        assert(!gangstar_glq_running() || stats.copied_bytes == before_city + 80);
         // Temporary-heap stream (block), interleaved with a stable one.
         CALL(glEnableVertexAttribArray, 1u);
         CALL(glVertexAttribPointer, 0u, 2, GL_FLOAT, 0, 12, heap_block + 4);
@@ -191,8 +276,9 @@ static void frame(unsigned seed) {
     }
 }
 
-static void reset_gl(void) { memset(&gl, 0, sizeof(gl)); swaps = 0; }
+static void reset_gl(void) { memset(&gl, 0, sizeof(gl)); swaps = 0; names_count = 0; }
 int main(void) {
+    glq_test_settled_begin = (uintptr_t)settled_block; glq_test_settled_end = glq_test_settled_begin + sizeof(settled_block);
     glq_test_set_target("glBindBuffer", f_bind_buffer);
     glq_test_set_target("glVertexAttribPointer", g_attrib_pointer);
     glq_test_set_target("glEnableVertexAttribArray", g_enable);
@@ -207,6 +293,12 @@ int main(void) {
     glq_test_set_target("glDrawElements", g_draw_elements);
     glq_test_set_target("glDrawArrays", g_draw_arrays);
     glq_test_set_target("glTexParameteri", g_tex_parameter);
+    glq_test_set_target("glGenTextures", g_gen); glq_test_set_target("glGenBuffers", g_gen);
+    glq_test_set_target("glBindTexture", g_bind_texture); glq_test_set_target("glActiveTexture", g_active);
+    glq_test_set_target("glDeleteTextures", g_delete_textures); glq_test_set_target("glCompressedTexImage2D", g_compressed);
+    glq_test_set_target("glTexImage2D", g_image); glq_test_set_target("glTexSubImage2D", g_part);
+    glq_test_set_target("glBufferData", g_buffer_data); glq_test_set_target("glTexParameterf", g_parameterf);
+    glq_test_set_target("glPixelStorei", g_pixel_store); glq_test_set_target("glGetError", g_get_error);
 
     reset_gl();
     for (unsigned s = 0; s < 3; ++s) frame(s);
@@ -225,11 +317,20 @@ int main(void) {
     for (unsigned i = 0; i < direct_count; ++i) {
         if (gl.log[i] != direct[i]) { printf("mismatch at call %u: %llx vs %llx\n", i, (unsigned long long)gl.log[i], (unsigned long long)direct[i]); return 1; }
     }
-    assert(swaps == 36);
-    assert(kept_pins == 36 * 3);   // two streams, then one
+    assert(swaps == 36 && lists_drawn == 36 && settled_drawn == 72); lists_drawn = settled_drawn = 0;
+    assert(kept_pins == 36 * 2);   // two streams of one block, then one
     if (pass) assert(gangstar_glq_consumed() < glq_test_origin);   // it did wrap
     }
     assert(glq_test_sync_draws() == 0);
+    assert(uploads_told == 72 && !atomic_load(&uploads_waiting) && !atomic_load(&upload_errors) && lent.handed == 48 && lent.unexpected == 24);
+    // A failed upload: the next ones run at once, so the engine is told itself.
+    texture_names = (Names){0}; buffer_names = (Names){0}; reset_gl(); glq_test_start(storage);
+    uint32_t some[64] = {0}; fail_upload = 1;
+    CALL(glTexImage2D, 0x0DE1u, 0, 0x1908, 8, 8, 0, 0x1908u, 0x1401u, some); gangstar_glq_drain();
+    assert(atomic_load(&upload_errors) == 1); fail_upload = 1;
+    CALL(glTexImage2D, 0x0DE1u, 0, 0x1908, 8, 8, 0, 0x1908u, 0x1401u, some);
+    assert(((GLenum (*)(void))glq_test_recorder("glGetError"))() == 0x505);
+    glq_test_stop();
     printf("GL queue: %u calls replayed identically through a %u-byte ring (wraparound), volatile heap/stack/uniform/index data and reused small-draw arrays captured, VBO offsets kept, frame fence passed\n",
         direct_count, (unsigned)GLQ_RING_BYTES);
     return 0;

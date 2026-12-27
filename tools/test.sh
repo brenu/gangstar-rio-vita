@@ -46,6 +46,8 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I source -pthread source/gangstar_file_na
 work/tests/gangstar_file_names
 cc -std=c11 -O2 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -I source source/gangstar_loose_index.c tools/test_gangstar_loose_index.c -o work/tests/gangstar_loose_index
 work/tests/gangstar_loose_index
+# Release builds drop these log macros with their arguments: set-up calls must not hide there.
+! grep -nE 'l_(info|debug|success|wait)\(.*_(init|install)[a-z_]*\(' source/*.c source/reimpl/*.c source/utils/*.c
 cc -std=c11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_obb_path.c -o work/tests/gangstar_obb_path
 work/tests/gangstar_obb_path
 cc -std=c11 -O2 -Wall -Wextra -Werror -I source -pthread source/gangstar_mutex.c tools/test_gangstar_mutex.c -o work/tests/gangstar_mutex
@@ -186,6 +188,14 @@ cc -std=gnu11 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -
 work/tests/gangstar_memcpy
 cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_find_random.c -o work/tests/gangstar_find_random
 work/tests/gangstar_find_random
+cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_name_index.c -o work/tests/gangstar_name_index
+work/tests/gangstar_name_index
+cc -std=c11 -O1 -g -D_GNU_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source source/gangstar_save_writer.c tools/test_gangstar_save_writer.c -pthread -o work/tests/gangstar_save_writer
+work/tests/gangstar_save_writer
+cc -std=c11 -O1 -g -D_GNU_SOURCE -fsanitize=thread -Wall -Wextra -Werror -I source source/gangstar_save_writer.c tools/test_gangstar_save_writer.c -pthread -o work/tests/gangstar_save_writer_threads
+work/tests/gangstar_save_writer_threads
+cc -std=c11 -O1 -g -D_GNU_SOURCE -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_model_preread.c -o work/tests/gangstar_model_preread
+work/tests/gangstar_model_preread
 cc -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I source tools/test_gangstar_material_reuse.c -o work/tests/gangstar_material_reuse
 work/tests/gangstar_material_reuse
 work/tests/gangstar_script_pace
@@ -280,6 +290,18 @@ cc -std=gnu11 -O1 -g -fsanitize=thread -pthread -Wall -Wextra -Werror -Wno-unuse
 work/tests/gangstar_glq_tsan
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_static_buffers.c -o work/tests/gangstar_static_buffers
 work/tests/gangstar_static_buffers
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_sky_view.c -lm -o work/tests/gangstar_sky_view
+work/tests/gangstar_sky_view
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_anim_walk.c -lm -o work/tests/gangstar_anim_walk
+work/tests/gangstar_anim_walk
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -I source tools/test_gangstar_material_copy.c -o work/tests/gangstar_material_copy
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -I source tools/test_gangstar_kept_lists.c -o work/tests/gangstar_kept_lists
+work/tests/gangstar_kept_lists
+cc -std=gnu11 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror tools/test_vitagl_copy_ahead.c -o work/tests/vitagl_copy_ahead
+work/tests/vitagl_copy_ahead
+work/tests/gangstar_material_copy
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -I source tools/test_gangstar_occlusion.c -lm -o work/tests/gangstar_occlusion
+work/tests/gangstar_occlusion
 cc -std=gnu11 -O2 -pthread -Wall -Wextra -Werror -Wno-unused-function -DGLQ_RING_BYTES=65536u -I source tools/test_gangstar_glq.c -o work/tests/gangstar_glq_big
 work/tests/gangstar_glq_big
 # Without the small-draw copy the reused "UI" array must be caught as a mismatch.

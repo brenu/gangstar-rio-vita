@@ -13,6 +13,7 @@
 #include "gangstar_archive_cache.h"
 #include "gangstar_obb_path.h"
 #include "gangstar_loose_index.h"
+#include "gangstar_save_writer.h"
 #include "gangstar_file_names.h"
 #include "gangstar_audio_probe.h"
 #include "gangstar_wait_perf.h"
@@ -137,6 +138,11 @@ FILE * fopen_soloader(const char * filename, const char * mode) {
     filename = gangstar_io_path(filename, normalized);
     if (!filename) return NULL;
     if(mode[0]!='r' || strchr(mode,'+'))rio_loose_index_mutation(filename);
+#ifdef GANGSTAR_SAVE_WRITER
+    // A save is built in memory and written by a thread of its own.
+    { FILE *save = rio_save_open(filename, mode); if (save) return save; }
+    if (mode[0] != 'r' || strchr(mode, '+')) rio_save_forget(filename); else rio_save_settle(filename);
+#endif
     if (reject_obb_child(filename)) return NULL;
     if(rio_loose_index_missing(filename)) { errno=ENOENT;return NULL; }
     // This Android loose-file fallback contains a Vita device path inside a
@@ -316,6 +322,10 @@ int open_soloader(const char * path, int oflag, ...) {
     if (!path) return -1;
     if((oflag & 3)!=0 || (oflag & (BIONIC_O_CREAT|BIONIC_O_TRUNC|BIONIC_O_TMPFILE)))
         rio_loose_index_mutation(path);
+#ifdef GANGSTAR_SAVE_WRITER
+    if ((oflag & 3) != 0 || (oflag & (BIONIC_O_CREAT|BIONIC_O_TRUNC|BIONIC_O_TMPFILE))) rio_save_forget(path);
+    else rio_save_settle(path);
+#endif
     if (reject_obb_child(path)) return -1;
     if(rio_loose_index_missing(path)) { errno=ENOENT;return -1; }
     if (strcmp(path, "/proc/cpuinfo") == 0) {
@@ -374,6 +384,14 @@ int stat_soloader(const char * path, stat64_bionic * buf) {
     }
 
     struct stat st;
+#ifdef GANGSTAR_SAVE_WRITER
+    int known;
+    if (rio_save_stat(path, &st, &known)) {
+        if (!known) stat_newlib_to_bionic(&st, buf);
+        return known;
+    }
+    rio_save_settle(path);
+#endif
 #ifdef USE_SCELIBC_IO
     int res = stat(path, &st);
 #else
@@ -383,6 +401,9 @@ int stat_soloader(const char * path, stat64_bionic * buf) {
     if (res == -2) res = stat(path, &st);
 #endif
 
+#ifdef GANGSTAR_SAVE_WRITER
+    rio_save_note_stat(path, &st, res);
+#endif
     if (res == 0)
         stat_newlib_to_bionic(&st, buf);
 
@@ -403,6 +424,9 @@ void gangstar_close_report(void) {
 }
 #endif
 int fclose_soloader(FILE * f) {
+#ifdef GANGSTAR_SAVE_WRITER
+    { int result; if (rio_save_close(f, &result)) return result; }
+#endif
 #if !defined(GANGSTAR_RELEASE_BUILD) && defined(__vita__)
     int timed = gangstar_wait_is_main();
     uint64_t t0 = timed ? sceKernelGetProcessTimeWide() : 0;
@@ -444,6 +468,9 @@ int close_soloader(int fd) {
 }
 
 DIR* opendir_soloader(char* _pathname) {
+#ifdef GANGSTAR_SAVE_WRITER
+    rio_save_settle(_pathname);
+#endif
     DIR* ret = opendir(_pathname);
     l_debug("opendir(\"%s\"): %p", _pathname, ret);
     return ret;

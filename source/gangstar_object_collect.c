@@ -19,6 +19,9 @@
 #include "utils/logger.h"
 #include <string.h>
 
+#ifdef GANGSTAR_OCCLUSION
+void gangstar_occlusion_pass(uintptr_t camera);
+#endif
 static inline uint32_t w(uintptr_t address) { return *(const volatile uint32_t *)address; }
 static inline void put(uintptr_t address, uint32_t value) { *(volatile uint32_t *)address = value; }
 static inline uintptr_t slot(uintptr_t object, uint32_t offset) { return w(w(object) + offset); }
@@ -137,6 +140,12 @@ uint32_t gangstar_collect_tree(uint32_t *r) {
     comparing = 1;
     return base + TREE_ENTRY + 4;                                // the engine walks; compared as it goes
 #else
+#ifdef GANGSTAR_HIDDEN_CHECK
+    { void gangstar_hidden_check_event(const char *, unsigned, unsigned); gangstar_hidden_check_event("walk", root, camera); }
+#endif
+#ifdef GANGSTAR_OCCLUSION
+    gangstar_occlusion_pass(camera);
+#endif
     const uint32_t count = walk(root, context, frustum, 0, 0);
     visits += count; r[11] = count;
     return base + TREE_EXIT;

@@ -1,9 +1,15 @@
 #ifndef GANGSTAR_STATIC_BUFFERS_H
 #define GANGSTAR_STATIC_BUFFERS_H
 #include <stdint.h>
+#include <stdatomic.h>
 /* Which parts of the city's vertex buffer have settled. Pure bookkeeping: no
  * engine or GPU access, so it can be tested on the PC. */
-#define RIO_STATIC_IN_FLIGHT 4u           // frames the GPU may still read a drawn range
+#ifdef GANGSTAR_GL_QUEUE
+#define RIO_STATIC_QUEUED 1u              // the GL worker runs up to a frame behind
+#else
+#define RIO_STATIC_QUEUED 0u
+#endif
+#define RIO_STATIC_IN_FLIGHT (4u + RIO_STATIC_QUEUED)   // frames the GPU may still read a drawn range
 #define RIO_STATIC_SETTLE 8u              // frames without a write before drawing in place
 #define RIO_STATIC_RESTLESS 600u          // the same after the engine moved vertices where they are: it will again
 /* The streamed city shares one buffer of several MB, written piece by piece
@@ -11,6 +17,8 @@
 #define RIO_STATIC_PAGE 2048u
 #define RIO_STATIC_PAGES 8192u
 #define RIO_STATIC_RANGES 512u            // power of two
+#define RIO_STATIC_REGION 64u             // pages that share a change counter
+#define RIO_STATIC_KNOWN 512u             // power of two
 typedef struct {
     uintptr_t begin, end;                 // 0 = no such buffer
     _Atomic uint32_t written[RIO_STATIC_PAGES];
@@ -18,25 +26,45 @@ typedef struct {
     _Atomic uint8_t flushed[RIO_STATIC_PAGES];   // the CPU cache holds nothing newer than memory
     // What was drawn in place lately, exactly: neighbours often share a page.
     struct { uintptr_t begin, end; uint32_t frame; } ranges[RIO_STATIC_RANGES];
+    /* Going through every page of every draw costs more than the draw. What was
+     * settled and flushed stays so until something there changes: `changes`
+     * counts that per region, after the pages above have been marked. */
+    _Atomic uint32_t changes[RIO_STATIC_PAGES / RIO_STATIC_REGION];
+    struct { uint16_t first, last; uint32_t changes, valid; } known[RIO_STATIC_KNOWN];   // draw thread only
     uint32_t next, finished;              // finished: every frame before this one has left the GPU
 } RioStaticPool;
+static inline void rio_pool_changed(RioStaticPool *p, uint32_t first, uint32_t last) {
+    for (uint32_t r = first / RIO_STATIC_REGION; r <= last / RIO_STATIC_REGION; ++r) atomic_fetch_add_explicit(&p->changes[r], 1, memory_order_release);
+}
+// The counters only grow, so an equal sum means that none of them moved.
+static inline uint32_t rio_pool_changes(const RioStaticPool *p, uint32_t first, uint32_t last) {
+    uint32_t sum = 0;
+    for (uint32_t r = first / RIO_STATIC_REGION; r <= last / RIO_STATIC_REGION; ++r) sum += atomic_load_explicit(&p->changes[r], memory_order_relaxed);
+    atomic_thread_fence(memory_order_acquire);
+    return sum;
+}
 // Another thread wrote here. Which pages is all that matters: see the delayed frees.
 static inline void rio_pool_touched(RioStaticPool *p, uintptr_t begin, uintptr_t end, uint32_t frame) {
     if (begin < p->begin) begin = p->begin;
     if (end > p->end) end = p->end;
     if (!p->begin || begin >= end) return;
-    for (uint32_t i = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE; i <= last; ++i) { p->written[i] = frame; p->flushed[i] = 0; }
+    const uint32_t first = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE;
+    for (uint32_t i = first; i <= last; ++i) { atomic_store_explicit(&p->written[i], frame, memory_order_relaxed); atomic_store_explicit(&p->flushed[i], 0, memory_order_relaxed); }
+    rio_pool_changed(p, first, last);
 }
 // Billboards and broken objects are changed where they are, over and over: copied until they rest.
 static inline void rio_pool_moved(RioStaticPool *p, uintptr_t begin, uintptr_t end, uint32_t frame) {
     if (begin < p->begin) begin = p->begin;
     if (end > p->end) end = p->end;
     if (!p->begin || begin >= end) return;
-    for (uint32_t i = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE; i <= last; ++i) p->moved[i] = frame;
+    const uint32_t first = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE;
+    for (uint32_t i = first; i <= last; ++i) atomic_store_explicit(&p->moved[i], frame, memory_order_relaxed);
+    rio_pool_changed(p, first, last);
 }
 static inline void rio_pool_start(RioStaticPool *p, uintptr_t begin, uint32_t size, uint32_t frame) {
     p->begin = p->end = 0; p->finished = frame; p->next = 0;
     for (unsigned i = 0; i < RIO_STATIC_RANGES; ++i) p->ranges[i].begin = p->ranges[i].end = 0;
+    for (unsigned i = 0; i < RIO_STATIC_KNOWN; ++i) p->known[i].valid = 0;
     if (!size || size > RIO_STATIC_PAGE * RIO_STATIC_PAGES) return;
     for (uint32_t i = 0; i <= (size - 1) / RIO_STATIC_PAGE; ++i) { p->written[i] = frame; p->moved[i] = frame - RIO_STATIC_RESTLESS; p->flushed[i] = 0; }
     p->end = begin + size; p->begin = begin;
@@ -45,9 +73,9 @@ static inline void rio_pool_start(RioStaticPool *p, uintptr_t begin, uint32_t si
 static inline int rio_pool_settled(const RioStaticPool *p, uintptr_t begin, uintptr_t end, uint32_t frame, uint32_t *newest) {
     uint32_t youngest = UINT32_MAX; int restless = 0;
     for (uint32_t i = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE; i <= last; ++i) {
-        uint32_t age = frame - p->written[i];
+        uint32_t age = frame - atomic_load_explicit(&p->written[i], memory_order_relaxed);
         if (age < youngest) youngest = age;
-        if (frame - p->moved[i] < RIO_STATIC_RESTLESS) restless = 1;
+        if (frame - atomic_load_explicit(&p->moved[i], memory_order_relaxed) < RIO_STATIC_RESTLESS) restless = 1;
     }
     *newest = frame - youngest;
     return youngest >= RIO_STATIC_SETTLE && !restless;
@@ -55,11 +83,24 @@ static inline int rio_pool_settled(const RioStaticPool *p, uintptr_t begin, uint
 // Takes the next run of pages in the range that must be flushed before the GPU reads them. 0 = none left.
 static inline int rio_pool_unflushed(RioStaticPool *p, uintptr_t begin, uintptr_t end, uintptr_t *from, uint32_t *bytes) {
     uint32_t i = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE, first;
-    while (i <= last && p->flushed[i]) ++i;
+    while (i <= last && atomic_load_explicit(&p->flushed[i], memory_order_relaxed)) ++i;
     if (i > last) return 0;
-    for (first = i; i <= last && !p->flushed[i]; ++i) p->flushed[i] = 1;
+    for (first = i; i <= last && !atomic_load_explicit(&p->flushed[i], memory_order_relaxed); ++i) atomic_store_explicit(&p->flushed[i], 1, memory_order_relaxed);
     *from = p->begin + first * RIO_STATIC_PAGE; *bytes = (i - first) * RIO_STATIC_PAGE;
     if (*from + *bytes > p->end) *bytes = p->end - *from;
+    return 1;
+}
+/* The two questions above for one draw, remembered. 1 = settled, and `flush`
+ * has been called for what the CPU cache may still hold. */
+static inline int rio_pool_ready(RioStaticPool *p, uintptr_t begin, uintptr_t end, uint32_t frame, void (*flush)(uintptr_t, uint32_t)) {
+    const uint32_t first = (begin - p->begin) / RIO_STATIC_PAGE, last = (end - 1 - p->begin) / RIO_STATIC_PAGE;
+    const uint32_t changes = rio_pool_changes(p, first, last);   // before looking: a later change must not go unnoticed
+    typeof(p->known[0]) *k = &p->known[(first * 31u + last) & (RIO_STATIC_KNOWN - 1)];
+    if (k->valid && k->first == first && k->last == last && k->changes == changes) return 1;
+    uint32_t newest, bytes; uintptr_t from;
+    if (!rio_pool_settled(p, begin, end, frame, &newest)) return 0;
+    while (rio_pool_unflushed(p, begin, end, &from, &bytes)) flush(from, bytes);
+    k->first = (uint16_t)first; k->last = (uint16_t)last; k->changes = changes; k->valid = 1;
     return 1;
 }
 static inline void rio_pool_drawn(RioStaticPool *p, uintptr_t begin, uintptr_t end, uint32_t frame) {
@@ -97,7 +138,7 @@ static inline unsigned rio_pool_written(RioStaticPool *p, uintptr_t begin, uintp
 /* Dropped blocks wait here before their space is used again, so nothing new is
  * written over vertices the GPU may still be reading. */
 #define RIO_STATIC_FREES 256u             // power of two
-#define RIO_STATIC_FREE_DELAY 5u          // frames: one that may still be listing it, and those in flight
+#define RIO_STATIC_FREE_DELAY (5u + RIO_STATIC_QUEUED)   // frames: one that may still be listing it, and those in flight
 typedef struct {
     struct { uintptr_t allocator, blocks; uint32_t frame; } entries[RIO_STATIC_FREES];
     uint32_t put, taken;

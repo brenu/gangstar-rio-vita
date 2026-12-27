@@ -15,7 +15,36 @@ static uintptr_t take(uintptr_t allocator, uint32_t range, uint32_t units, const
     rio_blocks_free(&city, allocator, taken, frame_now);   // the engine calls its own free, which is hooked
     return 0;
 }
+// Remembering which ranges are ready must never change an answer, nor lose a flush.
+static uint8_t dirty[2][300]; static unsigned which; static uintptr_t pool_at;
+static void clean(uintptr_t from, uint32_t bytes) { for (uint32_t i = (from - pool_at) / RIO_STATIC_PAGE; i <= (from + bytes - 1 - pool_at) / RIO_STATIC_PAGE; ++i) dirty[which][i] = 0; }
+static unsigned seed = 7; static unsigned pick(unsigned n) { seed = seed * 1103515245u + 12345u; return (seed >> 12) % n; }
+static void remembering(void) {
+    static RioStaticPool a, b; const uint32_t bytes = 300 * RIO_STATIC_PAGE - 77; unsigned drawn = 0, hits = 0; uint32_t f = 0xffffff00u;
+    pool_at = 0x83000010u; rio_pool_start(&a, pool_at, bytes, f); rio_pool_start(&b, pool_at, bytes, f);
+    for (unsigned i = 0; i < 300; ++i) dirty[0][i] = dirty[1][i] = 1;
+    uintptr_t mesh[40][2]; for (unsigned m = 0; m < 40; ++m) { mesh[m][0] = pool_at + pick(bytes - 9000); mesh[m][1] = mesh[m][0] + 1 + pick(m & 1 ? 9000 : (unsigned)(pool_at + bytes - mesh[m][0])); }
+    for (unsigned step = 0; step < 300000; ++step) {
+        if (!pick(40)) ++f;
+        const unsigned what = pick(400); const uintptr_t at = pool_at + pick(bytes - 600), to = at + 1 + pick(600);
+        if (what < 2) { rio_pool_touched(&a, at, to, f); rio_pool_touched(&b, at, to, f); for (uint32_t i = (at - pool_at) / RIO_STATIC_PAGE; i <= (to - 1 - pool_at) / RIO_STATIC_PAGE; ++i) dirty[0][i] = dirty[1][i] = 1; }
+        else if (what == 2 && !pick(20)) { rio_pool_moved(&a, at, to, f); rio_pool_moved(&b, at, to, f); }
+        else {
+            const uintptr_t *m = mesh[pick(40)]; uint32_t newest, n; uintptr_t from;
+            const int plain = rio_pool_settled(&a, m[0], m[1], f, &newest);
+            which = 0; if (plain) while (rio_pool_unflushed(&a, m[0], m[1], &from, &n)) clean(from, n);
+            const uint32_t first = (m[0] - pool_at) / RIO_STATIC_PAGE, last = (m[1] - 1 - pool_at) / RIO_STATIC_PAGE;
+            const typeof(b.known[0]) *k = &b.known[(first * 31u + last) & (RIO_STATIC_KNOWN - 1)];
+            hits += k->valid && k->first == first && k->last == last && k->changes == rio_pool_changes(&b, first, last);
+            which = 1; assert(rio_pool_ready(&b, m[0], m[1], f, clean) == plain);
+            if (plain) { ++drawn; for (uint32_t i = first; i <= last; ++i) assert(!dirty[1][i]); }
+        }
+    }
+    assert(drawn > 20000 && hits > 5000 && hits < drawn);
+    printf("remembered ranges: %u draws in place, %u from memory, every answer and flush as before\n", drawn, hits);
+}
 int main(void) {
+    remembering();
     // The engine functions it listens to can all be hooked.
     const uint32_t starts[8][2] = {{0xe92d4ff0u, 0xe24dd064u}, {0xe92d4ff0u, 0xe2514000u}, {0xe92d4ff0u, 0xe24dd044u}, {0xe92d4070u, 0xe1a04000u}, {0xe92d41f0u, 0xe1a04003u}, {0xe92d4030u, 0xe5d0c01bu}, {0xe92d45f0u, 0xe24dd00cu}, {0xe92d4030u, 0xe2515000u}}, none[2] = {0, 0};
     uint32_t code[6];

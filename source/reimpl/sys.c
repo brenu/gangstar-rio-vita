@@ -113,6 +113,9 @@ void abort_soloader() {
 
 void exit_soloader(int status) {
     l_info("Game requested process exit(%i) from %p", status, __builtin_return_address(0));
+#ifdef GANGSTAR_SAVE_WRITER
+    { int rio_save_finish(unsigned); rio_save_finish(5000); }
+#endif
     gangstar_log_finish();
     exit(status);
 }

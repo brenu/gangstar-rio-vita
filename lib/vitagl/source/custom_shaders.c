@@ -455,6 +455,14 @@ static GLboolean rio_has_client_stream(program *p) {
 }
 // The game knows which vertex buffers it no longer changes: no copy for those.
 extern int gangstar_static_stream(unsigned,uintptr_t,uintptr_t) __attribute__((weak));
+#ifdef RIO_VERTEX_COPY_AHEAD
+#include "utils/copy_ahead.h"
+#endif
+#ifdef RIO_VERTEX_COPY_AHEAD_COMPARE
+extern int gangstar_ab_off;
+struct {uint64_t us,bytes;unsigned calls;} rio_copy_way[2]; // 0 read-ahead, 1 the system's
+#endif
+extern void gangstar_vertex_source(uintptr_t,uintptr_t,unsigned) __attribute__((weak)); // Timing builds only
 typedef struct {uintptr_t begin,end;uint32_t attributes;} RioVertexCopySpan;
 static GLboolean rio_vertex_stream_extent(SceGxmVertexAttribute *attribute,SceGxmVertexStream *stream,
  const void *pointer,uint32_t first,uint32_t vertices,uintptr_t *begin,uintptr_t *end) {
@@ -601,7 +609,18 @@ static GLboolean rio_snapshot_streams_impl(program *p,SceGxmVertexAttribute *att
   }
   snapshot+=prefix;
   RIO_SNAPSHOT_NOTE(spans[j].begin,spans[j].end);
-  vgl_fast_memcpy(snapshot,(const void *)spans[j].begin,bytes);rio_snapshot_bytes+=bytes;
+  if(gangstar_vertex_source)for(unsigned i=0;i<p->attr_num;++i)if(spans[j].attributes&(1u<<i)){gangstar_vertex_source(spans[j].begin,spans[j].end,p->attr_map[i]);break;}
+#ifdef RIO_VERTEX_COPY_AHEAD_COMPARE
+  {const int off=gangstar_ab_off;const uint64_t began=sceKernelGetProcessTimeWide();
+  if(!off)rio_copy_ahead(snapshot,(const uint8_t *)spans[j].begin,bytes);
+  else vgl_fast_memcpy(snapshot,(const void *)spans[j].begin,bytes);
+  rio_copy_way[off].us+=sceKernelGetProcessTimeWide()-began;rio_copy_way[off].bytes+=bytes;++rio_copy_way[off].calls;}
+#elif defined(RIO_VERTEX_COPY_AHEAD)
+  rio_copy_ahead(snapshot,(const uint8_t *)spans[j].begin,bytes);
+#else
+  vgl_fast_memcpy(snapshot,(const void *)spans[j].begin,bytes);
+#endif
+  rio_snapshot_bytes+=bytes;
   for(unsigned i=0;i<p->attr_num;++i)if(spans[j].attributes&(1u<<i)) {
    uintptr_t source=(uintptr_t)ptrs[i]+(size_t)first*streams[i].stride;
    ptrs[i]=snapshot+(source-spans[j].begin);

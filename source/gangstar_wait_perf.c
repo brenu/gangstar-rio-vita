@@ -14,7 +14,7 @@ void gangstar_wait_frame(void) {
     stats = (GangstarWaitPerf){0}; event_count = 0;
 }
 uint64_t gangstar_wait_begin(void) {
-#ifdef GANGSTAR_RELEASE_BUILD
+#if defined(GANGSTAR_RELEASE_BUILD) && !(defined(GANGSTAR_FUNC_TIMING) && GANGSTAR_FUNC_TIMING_ZOOM == 5)
     return 0;
 #endif
     return atomic_load_explicit(&frame_thread, memory_order_relaxed) == sceKernelGetThreadId()

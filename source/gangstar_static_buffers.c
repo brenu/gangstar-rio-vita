@@ -19,6 +19,14 @@
 #include <psp2/kernel/processmgr.h>
 extern so_module so_mod;
 #include "gangstar_redirect.h"
+#ifdef GANGSTAR_GL_QUEUE
+#include "gangstar_glq.h"
+void gangstar_glq_attrib_pointer(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
+#define NEXT_ATTRIB_POINTER gangstar_glq_attrib_pointer
+#else
+#define NEXT_ATTRIB_POINTER glVertexAttribPointer_soloader
+#define gangstar_glq_drain() ((void)0)
+#endif
 void glVertexAttribPointer_soloader(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
 
 // IBuffer: +8 data, +12 size, +26 flags (1 = owns the data).
@@ -33,15 +41,18 @@ static _Atomic uint32_t frame_number = 1;
 static uintptr_t stream_buffer[16];       // the IBuffer behind each vertex attribute
 static int installed, draw_thread;
 static RioStaticPool pool;
+#ifdef GANGSTAR_VERTEX_SOURCES
+uintptr_t gangstar_static_stream_buffer(unsigned attribute) { return attribute < 16 ? stream_buffer[attribute] : 0; }
+#endif
 static uintptr_t pool_buffer;             // its IBuffer
 static _Atomic uint32_t pool_writes, pool_kb16, pool_busy[5], pool_block_writes, pool_moves, block_waits, block_gave_up, pool_same, pool_maps, pool_whole, flushes, frees, wait_us, waits, worst_wait_us;
 extern SceGxmContext *gxm_context;       // vitaGL's
-static struct { uint32_t settled_kb16, young_kb16, other_kb16, settled, young, other, checked, changed; } drawn;
+static struct { uint32_t settled_kb16, young_kb16, other_kb16, settled, young, other, checked, changed, restless; } drawn;
 
 uintptr_t gangstar_static_caller[2] __attribute__((used));   // return address, r5
 static void __attribute__((used)) attrib_pointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
     if (index < 16) stream_buffer[index] = gangstar_static_caller[0] == so_mod.text_base + SETUP_ARRAYS_RETURN ? gangstar_static_caller[1] : 0;
-    glVertexAttribPointer_soloader(index, size, type, normalized, stride, pointer);
+    NEXT_ATTRIB_POINTER(index, size, type, normalized, stride, pointer);
 }
 // The engine's setupArrays holds the IBuffer in r5 when it calls.
 __attribute__((naked, target("arm"))) void gangstar_static_attrib_pointer(void) {
@@ -60,21 +71,25 @@ static volatile uint32_t doing[2][4];     // [0] draw thread, [1] others: step, 
 /* Before the engine changes part of the city's buffer. If a frame still being
  * drawn reads that part, let the GPU finish first; then nothing earlier than
  * this frame can be in the way, so this happens at most once a frame. */
-static void pool_written(uintptr_t begin, uintptr_t end) {
-    const uint32_t now = frame_number;
-    // Only the draw thread may use the graphics library. The others only fill space that has waited: see free_blocks.
-    if (draw_thread && sceKernelGetThreadId() != draw_thread) { rio_pool_touched(&pool, begin, end, now); return; }
-    const unsigned busy = rio_pool_written(&pool, begin, end, now);
+static void pool_free_to_write(uintptr_t begin, uintptr_t end, uint32_t now) {   // draw thread only
+    const unsigned busy = rio_pool_busy(&pool, begin, end, now);
     if (!busy) return;
     ++pool_busy[busy];
     const uint64_t began = sceKernelGetProcessTimeWide();
     DOING(1, begin, busy);
+    gangstar_glq_drain();                    // draws still queued read it too
     if (busy == 1) glFinish();               // drawn in this very frame: not submitted yet
     else sceGxmFinish(gxm_context);
     DOING(0, begin, busy);
     pool.finished = busy == 1 ? now + 1 : now;
     const uint32_t us = (uint32_t)(sceKernelGetProcessTimeWide() - began);
     wait_us += us; ++waits; if (us > worst_wait_us) worst_wait_us = us;
+}
+static void pool_written(uintptr_t begin, uintptr_t end) {
+    const uint32_t now = frame_number;
+    rio_pool_touched(&pool, begin, end, now);
+    // Only the draw thread may use the graphics library. The others only fill space that has waited: see free_blocks.
+    if (!draw_thread || sceKernelGetThreadId() == draw_thread) pool_free_to_write(begin, end, now);
 }
 static uintptr_t (*engine_map)(uintptr_t, uint32_t, uint32_t, uint32_t);
 static uintptr_t map(uintptr_t b, uint32_t access, uint32_t offset, uint32_t size) {
@@ -112,9 +127,22 @@ static void *batch_copy(void *to, const void *from, size_t bytes) {
 // The same, where the allocator fills a new block (on the loading thread).
 static void *block_copy(void *to, const void *from, size_t bytes) {
     ++pool_block_writes;
-    // This space has rested: see blocks. A draw's range may still span it, as it does any gap between buildings.
-    pool_written((uintptr_t)to, (uintptr_t)to + bytes);
-    return memcpy(to, from, bytes);
+    int at_once = (uintptr_t)to >= pool.begin && (uintptr_t)to < pool.end;
+#ifdef GANGSTAR_TEST_SPOT
+    extern int gangstar_test_switch;
+    if (gangstar_test_switch) at_once = 0;   // as it was
+#endif
+    if (!at_once) { pool_written((uintptr_t)to, (uintptr_t)to + bytes); return memcpy(to, from, bytes); }
+    /* This space has rested: see blocks. A draw's range may still span it, as it
+     * does any gap between buildings, but no triangle uses it until the engine
+     * gets this block back. So it is not a change to anything on screen: written
+     * out to memory here, it can be drawn from the start, and the rest of its
+     * batch need not be copied for the next frames (up to 40 streams a frame
+     * while driving through new streets). */
+    if (!draw_thread || sceKernelGetThreadId() == draw_thread) pool_free_to_write((uintptr_t)to, (uintptr_t)to + bytes, frame_number);
+    memcpy(to, from, bytes);
+    kuKernelFlushCaches(to, bytes);
+    return to;
 }
 /* Billboards that turn to the camera and breakable objects: the engine queues
  * a copy of the vertices onto themselves, then changes them where they are. */
@@ -253,8 +281,49 @@ static void compare_frame(void) {
 }
 #endif
 
+int gangstar_static_memory(uintptr_t p) { return p >= pool.begin && p < pool.end; }
+static void flush(uintptr_t from, uint32_t bytes) { kuKernelFlushCaches((void *)from, bytes); ++flushes; }
+#ifdef GANGSTAR_AB
+// The change under test: remembering which ranges are ready. Both ways are counted and timed.
+extern int gangstar_ab_off;
+struct { uint64_t us; uint32_t calls, pages, remembered; } gangstar_static_way[2];
+static int ready_before(uintptr_t begin, uintptr_t end, uint32_t now) {   // as it was
+    uint32_t youngest = UINT32_MAX; int restless = 0;
+    const uint32_t first = (begin - pool.begin) / RIO_STATIC_PAGE, last = (end - 1 - pool.begin) / RIO_STATIC_PAGE;
+    for (uint32_t i = first; i <= last; ++i) {
+        const uint32_t age = now - pool.written[i];
+        if (age < youngest) youngest = age;
+        if (now - pool.moved[i] < RIO_STATIC_RESTLESS) restless = 1;
+    }
+    if (youngest < RIO_STATIC_SETTLE || restless) return 0;
+    for (uint32_t i = first; i <= last;) {
+        while (i <= last && pool.flushed[i]) ++i;
+        if (i > last) break;
+        const uint32_t from = i;
+        while (i <= last && !pool.flushed[i]) pool.flushed[i++] = 1;
+        uint32_t bytes = (i - from) * RIO_STATIC_PAGE; const uintptr_t at = pool.begin + from * RIO_STATIC_PAGE;
+        if (at + bytes > pool.end) bytes = pool.end - at;
+        flush(at, bytes);
+    }
+    return 1;
+}
+static int ready(uintptr_t begin, uintptr_t end, uint32_t now) {
+    const int off = gangstar_ab_off; const uint32_t first = (begin - pool.begin) / RIO_STATIC_PAGE, last = (end - 1 - pool.begin) / RIO_STATIC_PAGE;
+    const typeof(pool.known[0]) *k = &pool.known[(first * 31u + last) & (RIO_STATIC_KNOWN - 1)];
+    if (!off && k->valid && k->first == first && k->last == last && k->changes == rio_pool_changes(&pool, first, last)) ++gangstar_static_way[0].remembered;
+    const uint64_t began = sceKernelGetProcessTimeWide();
+    const int r = off ? ready_before(begin, end, now) : rio_pool_ready(&pool, begin, end, now, flush);
+    gangstar_static_way[off].us += sceKernelGetProcessTimeWide() - began; ++gangstar_static_way[off].calls; gangstar_static_way[off].pages += last - first + 1;
+    return r;
+}
+#else
+static int ready(uintptr_t begin, uintptr_t end, uint32_t now) { return rio_pool_ready(&pool, begin, end, now, flush); }
+#endif
 /* vitaGL asks before copying one attribute's vertices. 1 = draw them in place. */
 int gangstar_static_stream(unsigned attribute, uintptr_t begin, uintptr_t end) {
+#ifdef GANGSTAR_GL_QUEUE
+    if (gangstar_glq_is_worker()) return gangstar_glq_replay_settled(attribute);
+#endif
 #ifdef GANGSTAR_STATIC_BUFFERS_COMPARE
     if (compare_off) return 0;
 #endif
@@ -266,11 +335,15 @@ int gangstar_static_stream(unsigned attribute, uintptr_t begin, uintptr_t end) {
         if (pool.begin) pool_buffer = b;
     }
     if (!b || b != pool_buffer || begin < pool.begin || end > pool.end || begin >= end) { drawn.other_kb16 += kb16; ++drawn.other; return 0; }
-    uint32_t newest;
-    if (!rio_pool_settled(&pool, begin, end, now, &newest)) { drawn.young_kb16 += kb16; ++drawn.young; return 0; }
+    if (!ready(begin, end, now)) {
+        drawn.young_kb16 += kb16; ++drawn.young;
+#ifdef GANGSTAR_TEST_SPOT
+        uint32_t newest; rio_pool_settled(&pool, begin, end, now, &newest);
+        if (now - newest >= RIO_STATIC_SETTLE) ++drawn.restless;   // only because vertices were moved there
+#endif
+        return 0;
+    }
     drawn.settled_kb16 += kb16; ++drawn.settled;
-    uintptr_t from; uint32_t bytes;
-    while (rio_pool_unflushed(&pool, begin, end, &from, &bytes)) { kuKernelFlushCaches((void *)from, bytes); ++flushes; }
     rio_pool_drawn(&pool, begin, end, now);
 #ifdef GANGSTAR_STATIC_BUFFERS_VERIFY
     check(begin, end);
@@ -327,6 +400,9 @@ void gangstar_static_buffers_report(unsigned frames) {
     for (unsigned i = 0; i < 5; ++i) pool_busy[i] = 0;
 #ifdef GANGSTAR_STATIC_BUFFERS_VERIFY
     if (odd.in_note || odd.elsewhere) l_warn("RIO_STATIC_ODD_TOTAL in_note=%u elsewhere=%u one_chunk=%u many_chunks=%u", odd.in_note, odd.elsewhere, odd.one_chunk, odd.many_chunks);
+#endif
+#ifdef GANGSTAR_TEST_SPOT
+    l_warn("RIO_STATIC_YOUNG per_frame_x10 all=%u only_moved=%u", drawn.young * 10 / frames, drawn.restless * 10 / frames);
 #endif
     memset(&drawn, 0, sizeof(drawn));
 }

@@ -93,6 +93,7 @@ static int is_frame_thread(void) {
     return atomic_load_explicit(&frame_pthread_set, memory_order_acquire) &&
         pthread_equal(frame_pthread, pthread_self());
 }
+int gangstar_archive_frame_thread(void) { return is_frame_thread(); }
 void gangstar_archive_frame(unsigned frame) {
 #ifdef __vita__
     atomic_store_explicit(&trace_thread, sceKernelGetThreadId(), memory_order_relaxed);
@@ -416,6 +417,9 @@ static ssize_t physical_pread(int archive, int fd, void *buffer, size_t size, ui
     }
     return (ssize_t)done;
 }
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+uint64_t rio_main_read_us, rio_main_read_first; unsigned rio_main_read_bytes;
+#endif
 static ssize_t backing_read(void *context, void *buffer, size_t size, uint64_t offset) {
     struct BackingContext *io = context;
     if (offset > INT32_MAX) { errno = EOVERFLOW; return -1; }
@@ -430,8 +434,14 @@ static ssize_t backing_read(void *context, void *buffer, size_t size, uint64_t o
     pthread_mutex_unlock(&physical_lock[io->archive]);
     rio_storage_end(storage,(unsigned)io->archive,offset,size,(int)result);
 #else
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+    const uint64_t read_began = is_frame_thread() ? sceKernelGetProcessTimeWide() : 0;
+#endif
     result = physical_pread(io->archive, io->fd, buffer, size, offset, is_frame_thread());
     int saved_errno = errno;
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+    if (read_began) { rio_main_read_us += sceKernelGetProcessTimeWide() - read_began; rio_main_read_bytes += size; if (!rio_main_read_first) rio_main_read_first = offset; }
+#endif
 #endif
     if (io->tracing || io->audio) {
         uint64_t elapsed=trace_clock()-started;
@@ -757,7 +767,8 @@ void gangstar_archive_warm_protected(const uint32_t *kib, unsigned count) {
 void gangstar_archive_warm_entries(const uint32_t (*entries)[2], unsigned count) {
     if (!cache.block_count) return;
     for (unsigned e = 0; e < count; ++e) {
-        uint64_t begin = entries[e][0], end = begin + entries[e][1];
+        // The OBB streams read ahead one block (see fopen_soloader), so loading an entry also touches the block after it.
+        uint64_t begin = entries[e][0], end = begin + entries[e][1] + RIO_CACHE_BLOCK_SIZE;
         if (!rio_archive_cache_protect_extra(&cache, begin, end)) { l_warn("RIO_MODEL_WARM no protect slot"); return; }
         uint32_t kib[64]; unsigned n = 0;
         for (uint64_t block = begin / RIO_CACHE_BLOCK_SIZE * RIO_CACHE_BLOCK_SIZE; block < end && n < 64;

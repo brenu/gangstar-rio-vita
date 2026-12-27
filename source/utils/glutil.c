@@ -24,6 +24,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/processmgr.h>
+#include <stdatomic.h>
 
 // Helpers for our handling of shaders
 GLboolean skip_next_compile = GL_FALSE;
@@ -59,6 +60,18 @@ unsigned gangstar_vertex_scratch_ranges(uintptr_t *ranges,unsigned capacity) {
  unsigned which=stacks[0].tid==self?0:stacks[1].tid==self?1:stacks[0].tid==-1?0:1;
  SceUID stack_tid=stacks[which].tid;uintptr_t stack_lo=stacks[which].lo,stack_hi=stacks[which].hi;
  if(capacity<2)return 0;
+#ifdef GANGSTAR_GL_QUEUE
+ /* The heap is per thread: the GL worker has none, and "unknown" would make
+  * vitaGL copy every stream it draws, up to 5 MB a frame of streamed city. Its
+  * draws come from the frame thread, so that thread's ranges are the answer. */
+ static uintptr_t frame_ranges[4];
+ static _Atomic int have_frame_ranges;
+ extern int gangstar_glq_is_worker(void);
+ if(gangstar_glq_is_worker()) {
+  if(!atomic_load_explicit(&have_frame_ranges,memory_order_acquire))return 0;
+  memcpy(ranges,frame_ranges,sizeof(frame_ranges));return 2;
+ }
+#endif
  if(!resolved) {
   resolved=1;
   uintptr_t address=so_symbol(&so_mod,"_ZN6glitch4core20getProcessBufferHeapEv");
@@ -83,6 +96,14 @@ unsigned gangstar_vertex_scratch_ranges(uintptr_t *ranges,unsigned capacity) {
   }
   if(begin && end>begin && end-begin<=64u*1024*1024 && !(begin&3) && !(end&3) && stack_hi>stack_lo) {
    ranges[0]=begin;ranges[1]=end;ranges[2]=stack_lo;ranges[3]=stack_hi;
+#ifdef GANGSTAR_GL_QUEUE
+   // The game can give the heap another size: the worker first finishes what it has.
+   extern int gangstar_glq_is_frame_thread(void); extern void gangstar_glq_drain(void);
+   if(gangstar_glq_is_frame_thread() && memcmp(frame_ranges,ranges,sizeof(frame_ranges))) {
+    gangstar_glq_drain();
+    memcpy(frame_ranges,ranges,sizeof(frame_ranges));atomic_store_explicit(&have_frame_ranges,1,memory_order_release);
+   }
+#endif
    if(memcmp(reported,ranges,sizeof(reported))) {
     memcpy(reported,ranges,sizeof(reported));
     l_info("RIO_VERTEX_SCRATCH begin=%p end=%p bytes=%u stack_begin=%p stack_end=%p",(void *)begin,(void *)end,(unsigned)(end-begin),(void *)stack_lo,(void *)stack_hi);
@@ -171,6 +192,15 @@ void gl_swap() {
 #endif
 #ifdef GANGSTAR_STATIC_BUFFERS
     { void gangstar_static_buffers_frame_end(void); gangstar_static_buffers_frame_end(); }
+#endif
+#ifdef GANGSTAR_KEPT_LISTS
+    { void gangstar_kept_lists_frame_end(void); gangstar_kept_lists_frame_end(); }
+#endif
+#ifdef GANGSTAR_OCCLUSION
+    { void gangstar_occlusion_frame_end(void); gangstar_occlusion_frame_end(); }
+#endif
+#ifdef GANGSTAR_HIDDEN_CHECK
+    { void gangstar_hidden_check_frame_end(void); gangstar_hidden_check_frame_end(); }
 #endif
 }
 
@@ -767,7 +797,18 @@ void glDrawElements_soloader(GLenum mode, GLsizei count, GLenum type, const void
     { void gangstar_skin_census_draw(void); gangstar_skin_census_draw(); }
 #endif
     uint64_t began=gangstar_render_begin(RIO_RENDER_ELEMENTS,count>0?(unsigned)count:0);
+#ifdef GANGSTAR_HIDDEN_CHECK
+    int gangstar_hidden_check_begin(int); void gangstar_hidden_check_end(void);
+    const int counted = gangstar_hidden_check_begin(count);
+#endif
     glDrawElements(mode, count, type, indices);
+#ifdef GANGSTAR_HIDDEN_CHECK
+    if (counted) gangstar_hidden_check_end();
+    if (counted == 2) {
+        void gangstar_hidden_check_echo(void), vglRioVisWatchEnd(void);
+        gangstar_hidden_check_echo(); glDrawElements(mode, count, type, indices); vglRioVisWatchEnd(); void vglRioClip(int, int, int, int); vglRioClip(0, 0, 0, 0);
+    }
+#endif
     gangstar_render_end(RIO_RENDER_ELEMENTS,began);
 }
 #endif

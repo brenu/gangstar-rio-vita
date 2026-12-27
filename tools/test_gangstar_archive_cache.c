@@ -33,6 +33,12 @@ static void check(struct Source *source, uint64_t offset, size_t count) {
         offset, backing, source) == (ssize_t)expected);
     for (size_t i = 0; i < expected; ++i) assert(bytes[i] == value(offset + i, source->archive));
 }
+static void check_large(struct Source *source, uint64_t offset, size_t count) {
+    unsigned char *bytes = malloc(count); assert(bytes);
+    assert(rio_archive_cache_read(&cache, source->archive, length, bytes, count, offset, backing, source) == (ssize_t)count);
+    for (size_t i = 0; i < count; ++i) assert(bytes[i] == value(offset + i, source->archive));
+    free(bytes);
+}
 static void *worker(void *argument) {
     struct Source s = {.archive = (unsigned)(uintptr_t)argument};
     for (unsigned i = 0; i < 100; ++i)
@@ -155,6 +161,15 @@ int main(void) {
         check(&p, UINT64_C(1700000000), 512); before = p.calls;
         check(&p, UINT64_C(1700000000) + 600, 512); assert(p.calls == before);
         rio_archive_cache_protect(&cache, 0, 0, 0, 0);
+    }
+    // A large request goes past the cache, unless every block of it was read ahead.
+    if (cache.block_count * (uint64_t)RIO_CACHE_BLOCK_SIZE > 2 * RIO_CACHE_DIRECT_MIN) {
+        const uint64_t at = UINT64_C(1900000123); const size_t size = RIO_CACHE_DIRECT_MIN + 50000;
+        struct Source p = {.archive = 0};
+        for (uint64_t o = at; o < at + size; o += RIO_CACHE_BLOCK_SIZE) check(&p, o, 1);
+        check(&p, at + size - 1, 1); unsigned before = p.calls;
+        check_large(&p, at, size); assert(p.calls == before);                                // from memory
+        check_large(&p, at, size + 2 * RIO_CACHE_BLOCK_SIZE); assert(p.calls > before);      // its end is missing: from storage
     }
     // Extra protected entry (a vehicle model): survives a flood, never reported as a fill.
     {

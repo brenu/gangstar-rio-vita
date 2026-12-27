@@ -59,7 +59,17 @@ uint64_t rio_atlas_test_now(void);
 static uint64_t now_us(void) { return rio_atlas_test_now(); }
 #endif
 
-static void release(RioAtlasJob *job) { free(job->data); job->data = NULL; }
+#ifdef __vita__
+void vglEtc1ChainFree(void *data);
+#define gpu_free vglEtc1ChainFree
+#else
+#define gpu_free free
+#endif
+static void release(RioAtlasJob *job) {   // frame thread
+    free(job->data); job->data = NULL;
+    if (job->gpu) gpu_free(job->gpu);
+    job->gpu = NULL;
+}
 
 #ifdef __vita__
 // vitaGL reorders every ETC1 level into GPU (swizzled) order inside
@@ -199,6 +209,7 @@ static int read_header(int fd, int archive, uint32_t offset, uint32_t size, unsi
 
 #ifndef __vita__
 // Host tests rewrite their archive file; the real archives never change.
+void rio_atlas_test_forget_cancelled(void) { table.cancelled = 0; }
 void gangstar_atlas_stream_test_reset_headers(void) { memset(header_cache, 0, sizeof(header_cache)); }
 #endif
 
@@ -437,10 +448,118 @@ static void swap(RioAtlasJob *job) { rio_atlas_test_swap(job); }
 static int gangstar_texture_hot_offer(int a, uint64_t o, uint32_t s, void *d) { (void)a; (void)o; (void)s; (void)d; return 0; }
 #endif
 
+/* Staged swaps. Putting a 2048 chain in GPU order and copying it to graphics
+ * memory took 10-15 ms of one frame. Now the frame thread only reserves that
+ * memory; the copier fills it, and a later frame points the texture at it. */
+#ifndef GANGSTAR_GL_QUEUE
+// The chain as the texture will hold it: behind the levels the engine skipped.
+typedef struct { uint32_t width, height, levels; const unsigned char *first; } Chain;
+static int staged_chain(const RioAtlasJob *job, Chain *c) {
+    c->width = rio_lod_u32(job->header + 16); c->height = rio_lod_u32(job->header + 12); c->levels = rio_lod_u32(job->header + 28);
+    c->first = job->data + 128;
+    if (!c->width || !c->height || (c->width & (c->width - 1)) || (c->height & (c->height - 1)) || !c->levels) return 0;
+    for (unsigned skip = 0; skip < job->drop && c->levels > 1; ++skip, --c->levels) {
+        c->first += rio_atlas_level_bytes(c->width, c->height);
+        if (c->width > 1) c->width >>= 1;
+        if (c->height > 1) c->height >>= 1;
+    }
+    // Exactly the bytes that were read.
+    uint32_t w = c->width, h = c->height, total = 0;
+    for (uint32_t i = 0; i < c->levels; ++i) {
+        total += rio_atlas_level_bytes(w, h);
+        if (w > 1) w >>= 1;
+        if (h > 1) h >>= 1;
+    }
+    return c->levels <= 13 && (uint32_t)(c->first - (job->data + 128)) + total == job->read_size;
+}
+#ifdef __vita__
+void *vglEtc1ChainAlloc(uint32_t width, uint32_t height, uint32_t levels);
+int vglEtc1ChainInstall(GLuint name, void *data, uint32_t width, uint32_t height, uint32_t levels);
+#define staging_on 1
+static void order_level(unsigned char *out, const unsigned char *in, uint32_t width, uint32_t height) {
+    const uint32_t w = rio_atlas_blocks(width), h = rio_atlas_blocks(height);
+    SwizzleTexDataETC1(out, (uint8_t *)in, 0, 0, w, h, w, rio_atlas_blocks(width < height ? width : height));
+}
+#else
+int rio_atlas_test_staging;   // off: the earlier tests expect direct swaps
+int rio_atlas_test_no_memory;
+int rio_atlas_test_install(RioAtlasJob *job, uint32_t width, uint32_t height, uint32_t levels) __attribute__((weak));
+#define staging_on rio_atlas_test_staging
+static void *vglEtc1ChainAlloc(uint32_t w, uint32_t h, uint32_t levels) {
+    size_t n = 0;
+    for (; levels; --levels) { n += rio_atlas_level_bytes(w, h); if (w > 1) w >>= 1; if (h > 1) h >>= 1; }
+    return rio_atlas_test_no_memory ? NULL : malloc(n);
+}
+static void order_level(unsigned char *out, const unsigned char *in, uint32_t w, uint32_t h) { memcpy(out, in, rio_atlas_level_bytes(w, h)); }
+#endif
+static pthread_cond_t copy_work = PTHREAD_COND_INITIALIZER;
+static int copier_state;   // 0 not started, 1 running, -1 failed
+static void *copier(void *unused) {
+    (void)unused;
+#ifdef __vita__
+    sceKernelChangeThreadPriority(0, 210);   // below audio (191), before the reading worker (220)
+#endif
+    pthread_mutex_lock(&lock);
+    for (;;) {
+        int slot = -1;
+        for (unsigned i = 0; i < RIO_ATLAS_SLOTS; ++i)
+            if (table.jobs[i].state == RIO_ATLAS_COPYING && (slot < 0 || table.jobs[i].claimed_us < table.jobs[slot].claimed_us)) slot = (int)i;
+        if (slot < 0) { pthread_cond_wait(&copy_work, &lock); continue; }
+        // A COPYING job is this thread's: nothing else frees or moves it.
+        RioAtlasJob job = table.jobs[slot];
+        pthread_mutex_unlock(&lock);
+        Chain c;
+        if (!job.cancelled && staged_chain(&job, &c)) {
+            unsigned char *out = job.gpu; const unsigned char *in = c.first;
+            for (uint32_t level = 0; level < c.levels; ++level) {
+                const uint32_t bytes = rio_atlas_level_bytes(c.width, c.height);
+                if (job.swizzled) memcpy(out, in, bytes); else order_level(out, in, c.width, c.height);
+                out += bytes; in += bytes;
+                if (c.width > 1) c.width >>= 1;
+                if (c.height > 1) c.height >>= 1;
+            }
+            __sync_synchronize();
+        }
+        pthread_mutex_lock(&lock);
+        table.jobs[slot].state = RIO_ATLAS_STAGED;
+    }
+    return NULL;
+}
+// Frame thread, lock held: hands a loaded job to the copier. 0: upload it directly.
+static int stage(RioAtlasJob *job) {
+    Chain c;
+    if (!staging_on || copier_state < 0 || rio_atlas_job_bytes(job) < RIO_ATLAS_STAGE_MIN || !staged_chain(job, &c)) return 0;
+    if (!copier_state) {
+        pthread_t thread;
+        copier_state = pthread_create(&thread, NULL, copier, NULL) ? -1 : 1;
+        if (copier_state < 0) return 0;
+        pthread_detach(thread);
+    }
+    if (!(job->gpu = vglEtc1ChainAlloc(c.width, c.height, c.levels))) return 0;
+    job->state = RIO_ATLAS_COPYING;
+    pthread_cond_signal(&copy_work);
+    return 1;
+}
+static void install(RioAtlasJob *job) {
+    Chain c;
+    if (!job->gpu) { swap(job); return; }
+#ifdef __vita__
+    const int done = staged_chain(job, &c) && vglEtc1ChainInstall(job->gl, job->gpu, c.width, c.height, c.levels);
+#else
+    const int done = staged_chain(job, &c) && rio_atlas_test_install && rio_atlas_test_install(job, c.width, c.height, c.levels);
+#endif
+    if (!done) { gpu_free(job->gpu); swap(job); }   // not a texture this can be put into: the normal way
+    job->gpu = NULL;
+}
+#else
+#define stage(job) 0
+#define install swap
+#endif
+
 // Upload a taken job, then keep or free its bytes.
 static void finish_swap(RioAtlasJob *job) {
     uint64_t began = now_us();
-    swap(job);
+    install(job);
     swap_us += now_us() - began;
     // A full target is the entry's exact bytes: keep it for the next reopen.
     // Lightmaps stay out of it: the source cache already keeps the ones worth keeping.
@@ -453,28 +572,41 @@ static void finish_swap(RioAtlasJob *job) {
 static void queued_swap(void *taken) { finish_swap(taken); free(taken); }
 #endif
 
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+unsigned rio_swap_frame_us, rio_swap_frame_bytes, rio_swap_frame_count;   // this frame's swaps, for the slow-frame log
+#endif
 // Frame thread, once per frame: up to RIO_ATLAS_SWAP_MAX swaps, stopping once
 // RIO_ATLAS_SWAP_BYTES were uploaded (always at least one ready swap).
 void gangstar_atlas_stream_frame(void) {
     size_t uploaded = 0;
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+    rio_swap_frame_us = rio_swap_frame_bytes = rio_swap_frame_count = 0;
+#endif
     for (unsigned n = 0; n < RIO_ATLAS_SWAP_MAX && uploaded < RIO_ATLAS_SWAP_BYTES; ++n) {
         pthread_mutex_lock(&lock);
         size_t waiting_before = rio_atlas_ready_bytes(&table);
         int slot = rio_atlas_step(&table, now_us(), release);
         if (rio_atlas_ready_bytes(&table) < waiting_before) pthread_cond_signal(&work);   // room for another read
         if (slot < 0) { pthread_mutex_unlock(&lock); return; }
+        if (table.jobs[slot].state == RIO_ATLAS_READY && stage(&table.jobs[slot])) { pthread_mutex_unlock(&lock); continue; }
         RioAtlasJob job = table.jobs[slot];
         table.jobs[slot] = (RioAtlasJob){0};   // taken: the worker never sees READY jobs
         ++table.swapped;
         pthread_cond_signal(&work);
         pthread_mutex_unlock(&lock);
-        uploaded += rio_atlas_job_bytes(&job);
+        if (!job.gpu) uploaded += rio_atlas_job_bytes(&job);
 #ifdef GANGSTAR_GL_QUEUE
         RioAtlasJob *taken = malloc(sizeof(*taken));
         if (taken) { *taken = job; gangstar_glq_call(queued_swap, taken); continue; }
         GANGSTAR_GL_SYNC();
 #endif
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+        const uint64_t swap_began = now_us();
+#endif
         finish_swap(&job);
+#if defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5
+        rio_swap_frame_us += (unsigned)(now_us() - swap_began); rio_swap_frame_bytes += (unsigned)rio_atlas_job_bytes(&job); ++rio_swap_frame_count;
+#endif
     }
 }
 

@@ -1,10 +1,10 @@
-/* Diagnostic (non-release builds): which script commands cost main-thread
+/* Diagnostic (non-release builds, and the stall timing build): which script commands cost main-thread
  * time. Script::update runs the active command's update and, when it finishes,
  * Script::nextCommand starts the next one, possibly several per call. The time
  * between those points is charged to the command running at that moment,
  * named by its vtable (an offset in libgl2jni.so; symbolize _ZTV + 8).
  * Behaviour is unchanged: both hooks call the original functions. */
-#ifndef GANGSTAR_RELEASE_BUILD
+#if !defined(GANGSTAR_RELEASE_BUILD) || (defined(GANGSTAR_FUNC_TIMING_ZOOM) && GANGSTAR_FUNC_TIMING_ZOOM == 5)
 #include "gangstar_startup_trampoline.h"
 #include "gangstar_wait_perf.h"
 #include "utils/logger.h"
@@ -48,7 +48,7 @@ static uint32_t current_vtable(uint32_t script) {
 static inline uint32_t offset_of(uint32_t vtable) { return vtable ? vtable - (uint32_t)so_mod.load_addr : 0; }
 
 #define DEPTH 4u
-#define SEGMENTS 6u
+#define SEGMENTS 12u
 static struct Active {
     uint32_t script, vtable;
     uint64_t began, last;
@@ -96,12 +96,12 @@ static uint32_t h_update(uint32_t script, uint32_t dt) {
     if (total > window_max_update) window_max_update = total;
     if (total >= 3000) {
         window_slow++;
-        if (a && logged < 600) {
+        if (a && logged < 200) {
             char line[256]; int n = 0;
             for (unsigned i = 0; i < a->segments && n < (int)sizeof(line) - 24; ++i)
                 n += snprintf(line + n, sizeof(line) - (size_t)n, " %x:%u", (unsigned)offset_of(a->segment[i].vtable), (unsigned)a->segment[i].us);
             ++logged;
-            l_info("RIO_SCRIPT_SLOW frame=%u script=%x us=%llu steps=%u now=%x%s", frame_id, (unsigned)script,
+            l_warn("RIO_SCRIPT_SLOW frame=%u script=%x us=%llu steps=%u now=%x%s", frame_id, (unsigned)script,
                 (unsigned long long)total, a->steps, (unsigned)offset_of(current_vtable(script)), n ? line : "");
         }
     }

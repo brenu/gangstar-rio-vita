@@ -44,6 +44,10 @@ static void step(Machine *m) {
     }
     else if(word==0xe2801f83)m->r[1]=m->r[0]+524; // add r1,r0,#0x20c
     else if(word==0xe1530001)m->zero=m->r[3]==m->r[1];
+    else if (word == 0xe28000d8) m->r[0] += 216;      // add r0, r0, #216
+    else if (word == 0xe3a03ffa) m->r[3] = 1000;      // mov r3, #1000
+    else if (word == 0xe0000093) m->r[0] *= m->r[3];  // mul r0, r3, r0
+    else if (word == 0xe3520000) m->zero = m->r[2] == 0;
     else if (word == 0xe3530000 || word == 0xe3510000 || word == 0xe3500000) m->zero = m->r[(word>>16)&15] == 0;
     else if ((word & 0xfffff000) == 0xe24dd000) m->r[13] -= word & 255;
     else if ((word & 0xfff00000) == 0xe5d00000) {
@@ -131,7 +135,9 @@ int main(void) {
         // Height/collision census (28 Nov 2026): vpush d8-d13/d8-d11/d8-d15, ldrh, vldr.
         {0xe92d4ff0,0xed2d8b0c},{0xe92d0070,0xe1d040b2},{0xe92d4ff0,0xe5d03000},
         {0xe92d4ff0,0xed2d8b08},{0xe92d4ff0,0xed2d8b10},{0xe92d4070,0xedd15a00},
-        {0xedd27a00,0xedd25a03}
+        {0xedd27a00,0xedd25a03},
+        // Stall timing: glf::App::Update, purge, SceneNodeManager::update, Thread::Sleep.
+        {0xe92d4010,0xe28000d8},{0xe92d4070,0xe3a01004},{0xe5902428,0xe3520000},{0xe3a03ffa,0xe0000093}
     };
     static Machine original, relocated;
     for (unsigned scenario = 0; scenario < 2; ++scenario)
